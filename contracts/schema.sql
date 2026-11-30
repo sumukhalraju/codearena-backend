@@ -5,11 +5,10 @@
 -- application servers run migrations on boot when more than one replica exists.
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
-CREATE EXTENSION IF NOT EXISTS citext;
 
 CREATE TABLE users (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  email citext NOT NULL UNIQUE,
+  email text NOT NULL UNIQUE,
   username text NOT NULL UNIQUE,
   password_hash text NOT NULL,
   display_name text NOT NULL CHECK (char_length(display_name) BETWEEN 1 AND 40),

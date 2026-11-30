@@ -1,0 +1,340 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email           String    @unique
+  username        String    @unique
+  passwordHash    String    @map("password_hash")
+  displayName     String    @map("display_name")
+  role            String    @default("player")
+  rating          Int       @default(1200)
+  ratedMatches    Int       @default(0) @map("rated_matches")
+  wins            Int       @default(0)
+  losses          Int       @default(0)
+  draws           Int       @default(0)
+  emailVerifiedAt DateTime? @map("email_verified_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  refreshTokens      RefreshToken[]
+  passwordResets     PasswordResetToken[]
+  emailVerifications EmailVerificationToken[]
+  problems           Problem[]      @relation("authored")
+  seats         MatchPlayer[]
+  winsMatches   Match[]        @relation("winner")
+  submissions   Submission[]
+  roundScores   RoundScore[]
+  ratingEvents  RatingEvent[]
+  hostedLobbies Lobby[]        @relation("host")
+  lobbySeats    LobbyPlayer[]
+  seen          SeenProblem[]
+  pairLow       PairHistory[]  @relation("low")
+  pairHigh      PairHistory[]  @relation("high")
+  idempotency   IdempotencyKey[]
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  tokenHash  String    @unique @map("token_hash")
+  familyId   String    @map("family_id") @db.Uuid
+  expiresAt  DateTime  @map("expires_at")
+  revokedAt  DateTime? @map("revoked_at")
+  replacedBy String?   @map("replaced_by") @db.Uuid
+  userAgent  String?   @map("user_agent")
+  ip         String?   @db.Inet
+  createdAt  DateTime  @default(now()) @map("created_at")
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
+  usedAt    DateTime? @map("used_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("password_reset_tokens")
+}
+
+model EmailVerificationToken {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
+  usedAt    DateTime? @map("used_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("email_verification_tokens")
+}
+
+model Problem {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slug              String    @unique
+  language          String
+  difficulty        String
+  roundType         String    @map("round_type")
+  title             String
+  promptMd          String    @map("prompt_md")
+  starterCode       String?   @map("starter_code")
+  explanationMd     String    @map("explanation_md")
+  options           Json?
+  correctOptionId   String?   @map("correct_option_id")
+  timeLimitMs       Int       @default(2000) @map("time_limit_ms")
+  memoryLimitKb     Int       @default(131072) @map("memory_limit_kb")
+  isPublished       Boolean   @default(false) @map("is_published")
+  referencePassedAt DateTime? @map("reference_passed_at")
+  createdBy         String?   @map("created_by") @db.Uuid
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+  author            User?     @relation("authored", fields: [createdBy], references: [id])
+  tests             TestCase[]
+  rounds            MatchRound[]
+  seen              SeenProblem[]
+
+  @@map("problems")
+}
+
+model TestCase {
+  id             String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  problemId      String  @map("problem_id") @db.Uuid
+  visibility     String
+  ordinal        Int
+  inputText      String  @map("input_text")
+  expectedOutput String  @map("expected_output")
+  problem        Problem @relation(fields: [problemId], references: [id], onDelete: Cascade)
+
+  @@unique([problemId, visibility, ordinal])
+  @@map("test_cases")
+}
+
+model Match {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  origin           String
+  rated            Boolean
+  language         String
+  difficulty       String
+  status           String
+  countdownEndsAt  DateTime? @map("countdown_ends_at")
+  currentRound     Int?      @map("current_round")
+  winnerUserId     String?   @map("winner_user_id") @db.Uuid
+  endReason        String?   @map("end_reason")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  startedAt        DateTime? @map("started_at")
+  endedAt          DateTime? @map("ended_at")
+  winner           User?     @relation("winner", fields: [winnerUserId], references: [id])
+  players          MatchPlayer[]
+  rounds           MatchRound[]
+  submissions      Submission[]
+  scores           RoundScore[]
+  ratingEvents     RatingEvent[]
+  lobby            Lobby?
+  seen             SeenProblem[]
+  pair             PairHistory?
+
+  @@map("matches")
+}
+
+model MatchPlayer {
+  matchId              String    @map("match_id") @db.Uuid
+  userId               String    @map("user_id") @db.Uuid
+  seat                 Int
+  ratingBefore         Int       @map("rating_before")
+  ratingAfter          Int?      @map("rating_after")
+  totalScore           Int       @default(0) @map("total_score")
+  totalCorrectTimeMs   Int       @default(0) @map("total_correct_time_ms")
+  outcome              String?
+  lastDisconnectedAt   DateTime? @map("last_disconnected_at")
+  forfeit              Boolean   @default(false)
+  match                Match     @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  user                 User      @relation(fields: [userId], references: [id])
+
+  @@id([matchId, userId])
+  @@unique([matchId, seat])
+  @@map("match_players")
+}
+
+model MatchRound {
+  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  matchId             String    @map("match_id") @db.Uuid
+  roundIndex          Int       @map("round_index")
+  roundType           String    @map("round_type")
+  problemId           String    @map("problem_id") @db.Uuid
+  snapshot            Json
+  durationMs          Int       @map("duration_ms")
+  startsAt            DateTime? @map("starts_at")
+  endsAt              DateTime? @map("ends_at")
+  intermissionEndsAt  DateTime? @map("intermission_ends_at")
+  status              String
+  match               Match     @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  problem             Problem   @relation(fields: [problemId], references: [id])
+
+  @@unique([matchId, roundIndex])
+  @@map("match_rounds")
+}
+
+model RoundScore {
+  matchId          String  @map("match_id") @db.Uuid
+  roundIndex       Int     @map("round_index")
+  userId           String  @map("user_id") @db.Uuid
+  correct          Boolean
+  score            Int
+  timeUsedMs       Int?    @map("time_used_ms")
+  wrongAttempts    Int     @default(0) @map("wrong_attempts")
+  selectedOptionId String? @map("selected_option_id")
+  match            Match   @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  user             User    @relation(fields: [userId], references: [id])
+
+  @@id([matchId, roundIndex, userId])
+  @@map("round_scores")
+}
+
+model Submission {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  matchId        String    @map("match_id") @db.Uuid
+  roundIndex     Int       @map("round_index")
+  userId         String    @map("user_id") @db.Uuid
+  kind           String
+  language       String
+  sourceText     String?   @map("source_text")
+  optionId       String?   @map("option_id")
+  status         String
+  verdict        String?
+  testsPassed    Int?      @map("tests_passed")
+  testsTotal     Int?      @map("tests_total")
+  receivedAt     DateTime  @default(now()) @map("received_at")
+  judgedAt       DateTime? @map("judged_at")
+  counted        Boolean   @default(false)
+  idempotencyKey String    @map("idempotency_key")
+  match          Match     @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  user           User      @relation(fields: [userId], references: [id])
+  tests          SubmissionTest[]
+
+  @@unique([userId, idempotencyKey])
+  @@map("submissions")
+}
+
+model SubmissionTest {
+  submissionId String  @map("submission_id") @db.Uuid
+  ordinal      Int
+  visibility   String
+  verdict      String
+  timeMs       Int?    @map("time_ms")
+  stdoutExcerpt String? @map("stdout_excerpt")
+  submission   Submission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+
+  @@id([submissionId, ordinal])
+  @@map("submission_tests")
+}
+
+model RatingEvent {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  matchId        String   @map("match_id") @db.Uuid
+  ratingBefore   Int      @map("rating_before")
+  ratingAfter    Int      @map("rating_after")
+  delta          Int
+  k              Int
+  expectedScore  Decimal  @map("expected_score") @db.Decimal(8, 6)
+  actualScore    Decimal  @map("actual_score") @db.Decimal(3, 2)
+  createdAt      DateTime @default(now()) @map("created_at")
+  user           User     @relation(fields: [userId], references: [id])
+  match          Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, matchId])
+  @@map("rating_events")
+}
+
+model Lobby {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code       String   @unique
+  hostUserId String   @map("host_user_id") @db.Uuid
+  language   String
+  difficulty String
+  status     String
+  matchId    String?  @unique @map("match_id") @db.Uuid
+  expiresAt  DateTime @map("expires_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+  host       User     @relation("host", fields: [hostUserId], references: [id])
+  match      Match?   @relation(fields: [matchId], references: [id])
+  players    LobbyPlayer[]
+
+  @@map("lobbies")
+}
+
+model LobbyPlayer {
+  lobbyId  String   @map("lobby_id") @db.Uuid
+  userId   String   @map("user_id") @db.Uuid
+  joinedAt DateTime @default(now()) @map("joined_at")
+  lobby    Lobby    @relation(fields: [lobbyId], references: [id], onDelete: Cascade)
+  user     User     @relation(fields: [userId], references: [id])
+
+  @@id([lobbyId, userId])
+  @@map("lobby_players")
+}
+
+model SeenProblem {
+  userId    String   @map("user_id") @db.Uuid
+  problemId String   @map("problem_id") @db.Uuid
+  matchId   String   @map("match_id") @db.Uuid
+  seenAt    DateTime @default(now()) @map("seen_at")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  problem   Problem  @relation(fields: [problemId], references: [id])
+  match     Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@id([userId, problemId, matchId])
+  @@map("seen_problems")
+}
+
+model PairHistory {
+  userLow  String   @map("user_low") @db.Uuid
+  userHigh String   @map("user_high") @db.Uuid
+  matchId  String   @id @map("match_id") @db.Uuid
+  rated    Boolean
+  playedAt DateTime @default(now()) @map("played_at")
+  low      User     @relation("low", fields: [userLow], references: [id])
+  high     User     @relation("high", fields: [userHigh], references: [id])
+  match    Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@map("pair_history")
+}
+
+model IdempotencyKey {
+  userId       String   @map("user_id") @db.Uuid
+  key          String
+  requestHash  String   @map("request_hash")
+  responseCode Int      @map("response_code")
+  responseBody Json     @map("response_body")
+  createdAt    DateTime @default(now()) @map("created_at")
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, key])
+  @@map("idempotency_keys")
+}
+
+model AuditLog {
+  id          BigInt   @id @default(autoincrement())
+  actorUserId String?  @map("actor_user_id") @db.Uuid
+  action      String
+  entityType  String   @map("entity_type")
+  entityId    String?  @map("entity_id") @db.Uuid
+  metadata    Json     @default("{}")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@map("audit_log")
+}

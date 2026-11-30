@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: codearena-api
+    runtime: node
+    plan: free
+    buildCommand: corepack enable && corepack prepare pnpm@9.15.9 --activate && pnpm install --frozen-lockfile && pnpm exec prisma migrate deploy && pnpm build
+    startCommand: node dist/main.js
+    healthCheckPath: /health/live
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: EMBED_WORKER
+        value: "true"
+      - key: SANDBOX_DRIVER
+        value: piston
+      - key: SEED_DEMO_PACK
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: none
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: REQUIRE_EMAIL_VERIFICATION
+        value: "false"
+      - key: MAIL_MODE
+        value: log
+      - key: PISTON_URL
+        value: https://emkc.org
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: WEB_ORIGIN
+        sync: false
+      - key: JWT_ACCESS_SECRET
+        sync: false

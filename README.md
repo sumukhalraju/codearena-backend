@@ -26,38 +26,32 @@ Start with the parent files:
 
 Migrations are a one-shot command, not something the API runs on boot.
 
-## Stack to scaffold
-
-- Node.js 22, pnpm 9, TypeScript strict
-- NestJS
-- Prisma and PostgreSQL 16
-- Redis 7 and BullMQ
-- argon2id
-- Zod at the boundary
-- dockerode in the worker only
-- Vitest, Supertest, Testcontainers
-
-`packages/domain` is pure TypeScript. The worked scoring example in the parent match-engine doc is a unit test here. If the test and the doc disagree, the constants file and the doc win, and the code changes.
-
 ## Layout
 
-The directory tree to create is in the parent `docs/10-backend.md`. Follow it so reviews have a stable map: `apps/api`, `apps/worker`, `packages/domain`, `packages/db`, `sandbox/`.
+This repo is one NestJS package so a free Render web service can build it with one command. Domain rules live in `src/domain`. HTTP and the worker share `src/arena.service.ts`. `EMBED_WORKER=true` (the default) starts the matcher and the judge inside the API process. Set it to `false` and run `pnpm start:worker` when you have a second machine.
 
-## Commands, once `package.json` exists
+`SANDBOX_DRIVER=piston` sends source to the public Piston API. `SANDBOX_DRIVER=docker` uses the container flags from the parent judge doc and needs the local language images.
+
+The worked scoring example is `src/domain/rules.test.ts`. If that test and the parent doc disagree, `contracts/constants.json` and the doc win.
+
+## Commands
 
 ```powershell
+Copy-Item .env.example .env
 pnpm install
 pnpm db:migrate
-pnpm dev:api
-pnpm dev:worker
+pnpm dev
 ```
 
-Local PostgreSQL and Redis come from the parent file `deploy/docker-compose.data.yml`. Copy the parent `deploy/env.example` to `.env` in this repository.
+`pnpm dev` listens on port 4000 and, with `EMBED_WORKER=true`, also runs the worker. Local PostgreSQL and Redis come from the parent file `deploy/docker-compose.data.yml`.
 
 ```powershell
 pnpm test
 pnpm typecheck
+pnpm build
 ```
+
+Free hosting steps are in the parent file `docs/18-free-deploy.md`. `render.yaml` is the Render blueprint.
 
 ## Hard rules
 
