@@ -77,7 +77,6 @@ export class ArenaService {
         return;
       }
       if (event.type === "queue.watch") {
-        await this.realtime.touchPresence(event.userId);
         await this.publishPosition(event.userId);
         return;
       }
@@ -117,7 +116,6 @@ export class ArenaService {
       .hset(metaKey(userId), { language, difficulty, enqueuedAt, rating: String(user.rating) })
       .expire(metaKey(userId), 1800)
       .exec();
-    await this.realtime.touchPresence(userId, 60);
     return { language, difficulty, enqueuedAt, rating: user.rating };
   }
 
