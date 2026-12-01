@@ -108,15 +108,19 @@ function readCookie(req: AuthedRequest, name: string): string | null {
   const header = Array.isArray(raw) ? raw.join(";") : raw ?? "";
   for (const part of header.split(";")) {
     const [key, ...rest] = part.trim().split("=");
-    if (key === name) return decodeURIComponent(rest.join("="));
+    if (key === name) {
+      try {
+        return decodeURIComponent(rest.join("="));
+      } catch {
+        return null;
+      }
+    }
   }
   return null;
 }
 
 function clientIp(req: AuthedRequest): string {
-  const forwarded = req.headers["x-forwarded-for"];
-  const value = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-  return (value?.split(",")[0] ?? req.ip ?? "").trim();
+  return req.ip?.trim() ?? "";
 }
 
 function assertOrigin(req: AuthedRequest, config: ConfigService): void {

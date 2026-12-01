@@ -1,6 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import Docker from "dockerode";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { PassThrough } from "node:stream";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigService } from "./config.service";
@@ -26,7 +27,7 @@ export type JudgeOutcome = {
   tests: JudgeTestResult[];
 };
 
-type Obs = { stdout: string; stderr: string; code: number; signal: string | null; ms: number; oom: boolean };
+type Obs = { stdout: string; stderr: string; code: number; signal: string | null; ms: number; oom: boolean; outputLimit: boolean };
 
 const PISTON_NAME: Record<Language, string> = {
   python: "python",
@@ -97,13 +98,10 @@ export class JudgeService {
   }
 
   private classify(obs: Obs, expected: string): string {
+    if (obs.outputLimit || Buffer.byteLength(obs.stdout, "utf8") > RULES.limits.stdoutBytes) return "output_limit";
     if (obs.oom) return "memory_limit";
     if (obs.signal === "SIGKILL" || obs.signal === "SIGTERM") return "time_limit";
-    if (obs.code !== 0 && obs.stderr.toLowerCase().includes("error:") && !obs.stdout) {
-      const compileLike = /error:|syntaxerror|SyntaxError|unexpected/i.test(obs.stderr);
-      if (compileLike && obs.ms < 1500 && obs.stdout.length === 0) return "compile_error";
-    }
-    if (obs.stdout.length > RULES.limits.stdoutBytes) return "output_limit";
+    if (obs.code !== 0 && !obs.stdout && /(error:|syntaxerror|unexpected token|unexpected end)/i.test(obs.stderr)) return "compile_error";
     if (obs.code !== 0) return "runtime_error";
     return outputsMatch(obs.stdout, expected) ? "accepted" : "wrong_answer";
   }
@@ -129,6 +127,7 @@ export class JudgeService {
         compile_timeout: RULES.limits.compileTimeoutMs,
         run_memory_limit: limits.memoryLimitKb * 1024,
       }),
+      signal: AbortSignal.timeout(RULES.limits.compileTimeoutMs + limits.timeLimitMs + 5_000),
     });
     if (!response.ok) throw new Error(`piston ${response.status}`);
     const body = (await response.json()) as {
@@ -144,12 +143,13 @@ export class JudgeService {
       signal: run.signal,
       ms: Date.now() - started,
       oom: false,
+      outputLimit: Buffer.byteLength(run.stdout ?? "", "utf8") > RULES.limits.stdoutBytes,
     };
   }
 
   private async pistonVersion(language: string): Promise<string> {
     if (!this.versions) {
-      const response = await fetch(`${this.config.values.PISTON_URL}/api/v2/piston/runtimes`);
+      const response = await fetch(`${this.config.values.PISTON_URL}/api/v2/piston/runtimes`, { signal: AbortSignal.timeout(10_000) });
       if (!response.ok) throw new Error(`piston runtimes ${response.status}`);
       const list = (await response.json()) as Array<{ language: string; version: string }>;
       this.versions = new Map();
@@ -166,12 +166,14 @@ export class JudgeService {
     const spec = languageById(language);
     const dir = await mkdtemp(join(tmpdir(), "ca-"));
     const started = Date.now();
+    let container: Docker.Container | null = null;
     try {
-      await writeFile(join(dir, spec.sourceFile), source, "utf8");
+      await chmod(dir, 0o755);
+      await writeFile(join(dir, spec.sourceFile), source, { encoding: "utf8", mode: 0o644 });
       const docker = new Docker(process.platform === "win32" ? { socketPath: "//./pipe/docker_engine" } : undefined);
       const image = `codearena-lang-${language === "cpp" ? "cpp" : language}`;
       const command = spec.compile ? `${spec.compile} && ${spec.run}` : spec.run;
-      const container = await docker.createContainer({
+      container = await docker.createContainer({
         Image: image,
         Cmd: ["sh", "-c", command],
         User: "10000:10000",
@@ -179,7 +181,7 @@ export class JudgeService {
         OpenStdin: true,
         StdinOnce: true,
         HostConfig: {
-          AutoRemove: true,
+          AutoRemove: false,
           NetworkMode: "none",
           ReadonlyRootfs: true,
           CapDrop: ["ALL"],
@@ -192,34 +194,69 @@ export class JudgeService {
           Binds: [`${dir}:/work:ro`],
         },
       });
-      const stream = await container.attach({ stream: true, stdin: true, stdout: true, stderr: true, hijack: true });
-      const done = new Promise<Obs>((resolve) => {
-        const chunks: Buffer[] = [];
-        stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+      const runningContainer = container;
+      const stream = await runningContainer.attach({ stream: true, stdin: true, stdout: true, stderr: true, hijack: true });
+      const done = new Promise<Obs>((resolve, reject) => {
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        const outChunks: Buffer[] = [];
+        const errChunks: Buffer[] = [];
+        let outBytes = 0;
+        let outputExceeded = false;
+        let outKept = 0;
+        let errKept = 0;
+        stdout.on("data", (chunk: Buffer) => {
+          outBytes += chunk.length;
+          if (outBytes > RULES.limits.stdoutBytes && !outputExceeded) {
+            outputExceeded = true;
+            void runningContainer.kill().catch(() => undefined);
+          }
+          const remaining = RULES.limits.stdoutBytes + 1 - outKept;
+          if (remaining > 0) {
+            const kept = chunk.subarray(0, remaining);
+            outChunks.push(kept);
+            outKept += kept.length;
+          }
+        });
+        stderr.on("data", (chunk: Buffer) => {
+          const remaining = RULES.limits.stderrBytes - errKept;
+          if (remaining > 0) {
+            const kept = chunk.subarray(0, remaining);
+            errChunks.push(kept);
+            errKept += kept.length;
+          }
+        });
+        docker.modem.demuxStream(stream, stdout, stderr);
         stream.on("end", async () => {
-          const inspect = await container.inspect().catch(() => null);
-          const text = Buffer.concat(chunks).toString("utf8");
+          await runningContainer.wait().catch(() => undefined);
+          const inspect = await runningContainer.inspect().catch(() => null);
           resolve({
-            stdout: text.slice(0, RULES.limits.stdoutBytes + 1),
-            stderr: "",
+            stdout: Buffer.concat(outChunks).toString("utf8"),
+            stderr: Buffer.concat(errChunks).toString("utf8"),
             code: inspect?.State.ExitCode ?? 1,
             signal: null,
             ms: Date.now() - started,
             oom: Boolean(inspect?.State.OOMKilled),
+            outputLimit: outputExceeded,
           });
         });
+        stream.on("error", reject);
       });
-      stream.write(stdin);
-      stream.end();
-      await container.start();
+      await runningContainer.start();
+      stream.end(stdin);
       const timer = setTimeout(() => {
-        void container.kill().catch(() => undefined);
+        void runningContainer.kill().catch(() => undefined);
       }, limits.timeLimitMs + 1000);
-      const obs = await done;
-      clearTimeout(timer);
+      let obs: Obs;
+      try {
+        obs = await done;
+      } finally {
+        clearTimeout(timer);
+      }
       if (obs.ms > limits.timeLimitMs + 1000) return { ...obs, signal: "SIGKILL", code: 137 };
       return obs;
     } finally {
+      await container?.remove({ force: true }).catch(() => undefined);
       await rm(dir, { recursive: true, force: true });
     }
   }

@@ -187,26 +187,53 @@ export class ArenaService {
   }
 
   async joinLobby(userId: string, code: string) {
-    await this.assertFree(userId);
-    const lobby = await this.findLobby(code);
-    if (lobby.players.some((player) => player.userId === userId)) return this.shapeLobby(lobby);
-    if (lobby.status !== "open" || lobby.expiresAt.getTime() < Date.now()) {
-      throw new ApiError(404, "LOBBY_NOT_FOUND", "That lobby is not open.");
-    }
-    if (lobby.players.length >= 2) throw new ApiError(409, "LOBBY_FULL", "That lobby is full.");
-    if (!isLanguage(lobby.language) || !isDifficulty(lobby.difficulty)) throw new ApiError(409, "NO_PROBLEM", "That lobby cannot start.");
-    await this.prisma.lobbyPlayer.create({ data: { lobbyId: lobby.id, userId } });
-    const fresh = await this.findLobby(code);
-    if (fresh.players.length < 2) {
-      const view = await this.shapeLobby(fresh);
-      await this.publishLobby(view, fresh.players.map((player) => player.userId));
+    const normalized = code.trim().toUpperCase();
+    const joined = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM lobbies WHERE code = ${normalized} FOR UPDATE`;
+      const lobby = await tx.lobby.findUnique({ where: { code: normalized }, include: lobbyInclude });
+      if (!lobby) throw new ApiError(404, "LOBBY_NOT_FOUND", "Lobby not found.");
+      if (lobby.players.some((player) => player.userId === userId)) return { lobby, start: false };
+      if (lobby.status !== "open" || lobby.expiresAt.getTime() < Date.now()) {
+        throw new ApiError(404, "LOBBY_NOT_FOUND", "That lobby is not open.");
+      }
+      if (lobby.players.length >= 2) throw new ApiError(409, "LOBBY_FULL", "That lobby is full.");
+      if (!isLanguage(lobby.language) || !isDifficulty(lobby.difficulty)) throw new ApiError(409, "NO_PROBLEM", "That lobby cannot start.");
+      const memberIds = [...lobby.players.map((player) => player.userId), userId].sort();
+      const low = memberIds[0];
+      const high = memberIds[1];
+      if (low && high) await lockUsers(tx, low, high);
+      const activeMatch = await tx.matchPlayer.findFirst({ where: { userId: { in: memberIds }, match: { status: { in: ["countdown", "live"] } } } });
+      const activeLobby = await tx.lobbyPlayer.findFirst({ where: { userId, lobby: { status: { in: ["open", "countdown"] }, id: { not: lobby.id } } } });
+      if (activeMatch || activeLobby) throw new ApiError(409, "MATCH_IN_PROGRESS", "Finish your current match or leave your lobby first.");
+      await tx.lobbyPlayer.create({ data: { lobbyId: lobby.id, userId } });
+      const fresh = await tx.lobby.findUniqueOrThrow({ where: { id: lobby.id }, include: lobbyInclude });
+      const start = fresh.players.length === 2;
+      if (start) await tx.lobby.update({ where: { id: lobby.id }, data: { status: "countdown" } });
+      return { lobby: fresh, start };
+    }, { maxWait: 10_000, timeout: 15_000 });
+    if (!joined.start) {
+      const view = await this.shapeLobby(joined.lobby);
+      if (joined.lobby.players.length < 2) {
+        await this.publishLobby(view, joined.lobby.players.map((player) => player.userId));
+      }
       return view;
     }
-    const ids = fresh.players.map((player) => player.userId) as [string, string];
-    const created = await this.createMatch({ userIds: ids, language: lobby.language, difficulty: lobby.difficulty, origin: "lobby", rated: false });
+    const lobby = joined.lobby;
+    if (!isLanguage(lobby.language) || !isDifficulty(lobby.difficulty)) throw new ApiError(409, "NO_PROBLEM", "That lobby cannot start.");
+    const ids = lobby.players.map((player) => player.userId) as [string, string];
+    let created: Awaited<ReturnType<ArenaService["createMatch"]>>;
+    try {
+      created = await this.createMatch({ userIds: ids, language: lobby.language, difficulty: lobby.difficulty, origin: "lobby", rated: false });
+    } catch (error) {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.lobbyPlayer.deleteMany({ where: { lobbyId: lobby.id, userId } });
+        await tx.lobby.updateMany({ where: { id: lobby.id, status: "countdown", matchId: null }, data: { status: "open" } });
+      });
+      throw error;
+    }
     await this.prisma.lobby.update({
       where: { id: lobby.id },
-      data: { status: "countdown", matchId: created.matchId },
+      data: { matchId: created.matchId },
     });
     const view = await this.lobbyView(code, userId);
     await this.publishLobby(view, ids);
@@ -446,6 +473,12 @@ export class ArenaService {
       take: 10,
     });
     for (const row of running) {
+      const primary = await this.jobs.queue.getJob(`judge-${row.id}`);
+      const primaryState = await primary?.getState();
+      if (primaryState === "active" || primaryState === "waiting" || primaryState === "delayed" || primaryState === "waiting-children") continue;
+      const retry = await this.jobs.queue.getJob(`judge-retry-${row.id}`);
+      const retryState = await retry?.getState();
+      if (retryState === "active" || retryState === "waiting" || retryState === "delayed" || retryState === "waiting-children") continue;
       const changed = await this.prisma.submission.updateMany({ where: { id: row.id, status: "running" }, data: { status: "queued" } });
       if (changed.count === 1) await this.jobs.add("judge", { submissionId: row.id, jobId: `judge-retry:${row.id}` }, 0, 1);
     }
@@ -518,6 +551,10 @@ export class ArenaService {
         where: { userId: { in: [low, high] }, match: { status: { in: ["countdown", "live"] } } },
       });
       if (busy) throw new ApiError(409, "MATCH_IN_PROGRESS", "One of the players is already in a match.");
+      if (input.origin === "quick") {
+        const inLobby = await tx.lobbyPlayer.findFirst({ where: { userId: { in: [low, high] }, lobby: { status: { in: ["open", "countdown"] } } } });
+        if (inLobby) throw new ApiError(409, "MATCH_IN_PROGRESS", "One of the players is already in a lobby.");
+      }
       const picked = await this.pickProblems(tx, input.language, input.difficulty, [low, high]);
       if (!picked) throw new ApiError(409, "NO_PROBLEM", "The problem bank has no published set for this language and difficulty.");
       const since = new Date(Date.now() - RULES.matchmaking.samePairWindowHours * 3_600_000);
@@ -636,6 +673,12 @@ export class ArenaService {
       if (round.status === "active" && round.endsAt && round.endsAt.getTime() > Date.now() + 250) return "early" as const;
       const pending = await tx.submission.count({ where: { matchId, roundIndex, status: { in: ["queued", "running"] } } });
       if (pending > 0 && round.endsAt && Date.now() < round.endsAt.getTime() + RULES.judgeGraceMs) return "wait" as const;
+      if (pending > 0) {
+        await tx.submission.updateMany({
+          where: { matchId, roundIndex, status: { in: ["queued", "running"] } },
+          data: { status: "error", verdict: "internal_error", judgedAt: new Date() },
+        });
+      }
       for (const player of match.players) {
         const has = match.scores.some((score) => score.userId === player.userId && score.roundIndex === roundIndex);
         if (!has) {
@@ -718,10 +761,12 @@ export class ArenaService {
     const round = await this.prisma.matchRound.findUnique({ where: { matchId_roundIndex: { matchId: submission.matchId, roundIndex: submission.roundIndex } } });
     if (!round) return;
     const snap = asSnap(round.snapshot);
-    const cases: JudgeCase[] = [
-      ...snap.samples.map((test) => ({ ...test, visibility: "sample" as const })),
-      ...snap.hidden.map((test) => ({ ...test, visibility: "hidden" as const })),
-    ];
+    const cases: JudgeCase[] = submission.kind === "sample"
+      ? snap.samples.map((test) => ({ ...test, visibility: "sample" as const }))
+      : [
+          ...snap.samples.map((test) => ({ ...test, visibility: "sample" as const })),
+          ...snap.hidden.map((test) => ({ ...test, visibility: "hidden" as const })),
+        ];
     const outcome = await this.judge.execute(submission.language, submission.sourceText, cases, {
       timeLimitMs: snap.timeLimitMs,
       memoryLimitKb: snap.memoryLimitKb,
@@ -729,7 +774,11 @@ export class ArenaService {
     await this.redis.client.set(`submeta:${submission.id}`, JSON.stringify({ compileStderr: outcome.compileStderr, sampleExcerpt: outcome.sampleExcerpt }), "EX", 86_400);
     const internal = outcome.verdict === "internal_error";
     let score: number | null = null;
-    await this.prisma.$transaction(async (tx) => {
+    const applied = await this.prisma.$transaction(async (tx) => {
+      await lockMatch(tx, submission.matchId);
+      const fresh = await tx.submission.findUnique({ where: { id: submission.id } });
+      const match = await tx.match.findUnique({ where: { id: submission.matchId }, select: { status: true } });
+      if (!fresh || fresh.status !== "running" || match?.status !== "live") return false;
       await tx.submission.update({
         where: { id: submission.id },
         data: {
@@ -760,6 +809,7 @@ export class ArenaService {
             userId: submission.userId,
             kind: "graded",
             id: { not: submission.id },
+            receivedAt: { lt: submission.receivedAt },
             verdict: { notIn: ["accepted", "internal_error"] },
           },
         });
@@ -772,7 +822,10 @@ export class ArenaService {
           await tx.roundScore.create({
             data: { matchId: submission.matchId, roundIndex: submission.roundIndex, userId: submission.userId, correct: true, score, timeUsedMs: timeUsed, wrongAttempts: wrong },
           });
-        } else if (!existing.correct && submission.receivedAt.getTime() <= (round.endsAt?.getTime() ?? submission.receivedAt.getTime())) {
+        } else if (
+          submission.receivedAt.getTime() <= (round.endsAt?.getTime() ?? submission.receivedAt.getTime()) &&
+          (!existing.correct || timeUsed < (existing.timeUsedMs ?? Number.POSITIVE_INFINITY))
+        ) {
           await tx.roundScore.update({
             where: { matchId_roundIndex_userId: { matchId: submission.matchId, roundIndex: submission.roundIndex, userId: submission.userId } },
             data: { correct: true, score, timeUsedMs: timeUsed, wrongAttempts: wrong },
@@ -780,7 +833,9 @@ export class ArenaService {
         }
         await this.refreshTotals(tx, submission.matchId);
       }
+      return true;
     });
+    if (!applied) return;
     await this.realtime.publish(submission.userId, "submission.result", {
       submissionId: submission.id,
       roundIndex: submission.roundIndex,
@@ -798,6 +853,10 @@ export class ArenaService {
   }
 
   private async finalize(tx: Tx, matchId: string, endReason: "completed" | "forfeit", forcedWinner: string | null): Promise<void> {
+    await tx.submission.updateMany({
+      where: { matchId, status: { in: ["queued", "running"] } },
+      data: { status: "error", verdict: "internal_error", judgedAt: new Date() },
+    });
     const match = await tx.match.findUnique({ where: { id: matchId }, include: { players: true, scores: true } });
     if (!match || match.status === "final" || match.status === "void") return;
     const [a, b] = match.players;
@@ -882,6 +941,10 @@ export class ArenaService {
   }
 
   private async voidMatch(tx: Tx, match: { id: string; players: Array<{ userId: string; ratingBefore: number }> }, absentUserId: string | null): Promise<void> {
+    await tx.submission.updateMany({
+      where: { matchId: match.id, status: { in: ["queued", "running"] } },
+      data: { status: "error", verdict: "internal_error", judgedAt: new Date() },
+    });
     await tx.match.update({ where: { id: match.id }, data: { status: "void", endReason: "void_early", endedAt: new Date(), winnerUserId: null } });
     for (const player of match.players) {
       await tx.matchPlayer.update({
@@ -1191,7 +1254,7 @@ function asSnap(value: Prisma.JsonValue): Snap {
 }
 
 function currentRound(match: Loaded) {
-  if (match.status === "countdown") return null;
+  if (match.status === "countdown" || match.status === "void") return null;
   const active = match.rounds.find((round) => round.status === "active" || round.status === "intermission");
   if (active) return active;
   return match.rounds.slice().sort((a, b) => b.roundIndex - a.roundIndex)[0] ?? null;

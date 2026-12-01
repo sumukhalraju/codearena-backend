@@ -153,19 +153,23 @@ export class AuthService {
   }
 
   async resetPassword(token: string, password: string): Promise<void> {
-    if (password.length < RULES.auth.passwordMinLength) {
-      throw new ApiError(400, "AUTH_WEAK_PASSWORD", "Use at least 10 characters.");
+    if (password.length < RULES.auth.passwordMinLength || password.length > 200) {
+      throw new ApiError(400, "AUTH_WEAK_PASSWORD", "Password must be 10–200 characters.");
     }
     const row = await this.prisma.passwordResetToken.findUnique({ where: { tokenHash: hashToken(token) } });
     if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) {
       throw new ApiError(400, "AUTH_INVALID", "That reset link is not valid.");
     }
     const passwordHash = await hash(password, ARGON);
-    await this.prisma.$transaction([
-      this.prisma.user.update({ where: { id: row.userId }, data: { passwordHash } }),
-      this.prisma.passwordResetToken.update({ where: { id: row.id }, data: { usedAt: new Date() } }),
-      this.prisma.refreshToken.updateMany({ where: { userId: row.userId, revokedAt: null }, data: { revokedAt: new Date() } }),
-    ]);
+    await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.passwordResetToken.updateMany({
+        where: { id: row.id, usedAt: null, expiresAt: { gt: new Date() } },
+        data: { usedAt: new Date() },
+      });
+      if (claimed.count !== 1) throw new ApiError(400, "AUTH_INVALID", "That reset link is not valid.");
+      await tx.user.update({ where: { id: row.userId }, data: { passwordHash } });
+      await tx.refreshToken.updateMany({ where: { userId: row.userId, revokedAt: null }, data: { revokedAt: new Date() } });
+    });
   }
 
   async verifyEmail(token: string): Promise<void> {
@@ -173,10 +177,15 @@ export class AuthService {
     if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) {
       throw new ApiError(400, "AUTH_INVALID", "That verification link is not valid.");
     }
-    await this.prisma.$transaction([
-      this.prisma.user.update({ where: { id: row.userId }, data: { emailVerifiedAt: new Date() } }),
-      this.prisma.emailVerificationToken.update({ where: { id: row.id }, data: { usedAt: new Date() } }),
-    ]);
+    await this.prisma.$transaction(async (tx) => {
+      const now = new Date();
+      const claimed = await tx.emailVerificationToken.updateMany({
+        where: { id: row.id, usedAt: null, expiresAt: { gt: now } },
+        data: { usedAt: now },
+      });
+      if (claimed.count !== 1) throw new ApiError(400, "AUTH_INVALID", "That verification link is not valid.");
+      await tx.user.update({ where: { id: row.userId }, data: { emailVerifiedAt: now } });
+    });
   }
 
   async me(userId: string): Promise<PublicUser> {
@@ -229,22 +238,28 @@ export class AuthService {
     const refreshRaw = randomBytes(32).toString("hex");
     const familyId = previous?.familyId ?? randomUUID();
     const ipValue = /^(\d{1,3}\.){3}\d{1,3}$/.test(ip) || ip.includes(":") ? ip : null;
-    const created = await this.prisma.refreshToken.create({
-      data: {
-        userId: user.id,
-        tokenHash: hashToken(refreshRaw),
-        familyId,
-        expiresAt: new Date(Date.now() + RULES.auth.refreshTtlSec * 1000),
-        userAgent,
-        ip: ipValue,
-      },
-    });
-    if (previous) {
-      await this.prisma.refreshToken.update({
-        where: { id: previous.id },
-        data: { revokedAt: new Date(), replacedBy: created.id },
+    await this.prisma.$transaction(async (tx) => {
+      if (previous) {
+        const rotated = await tx.refreshToken.updateMany({
+          where: { id: previous.id, revokedAt: null, expiresAt: { gt: new Date() } },
+          data: { revokedAt: new Date() },
+        });
+        if (rotated.count !== 1) throw new ApiError(401, "AUTH_INVALID", "Sign in required.");
+      }
+      const replacement = await tx.refreshToken.create({
+        data: {
+          userId: user.id,
+          tokenHash: hashToken(refreshRaw),
+          familyId,
+          expiresAt: new Date(Date.now() + RULES.auth.refreshTtlSec * 1000),
+          userAgent,
+          ip: ipValue,
+        },
       });
-    }
+      if (previous) {
+        await tx.refreshToken.update({ where: { id: previous.id }, data: { replacedBy: replacement.id } });
+      }
+    });
     const accessToken = jwt.sign(
       { sub: user.id, username: user.username, role: user.role },
       this.config.values.JWT_ACCESS_SECRET,
