@@ -24,6 +24,7 @@
     "@nestjs/platform-express": "^10.4.15",
     "@node-rs/argon2": "^2.0.2",
     "@prisma/client": "^6.6.0",
+    "@upstash/redis": "^1.41.1",
     "bullmq": "^5.49.0",
     "dockerode": "^4.0.6",
     "ioredis": "^5.6.1",

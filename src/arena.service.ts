@@ -577,7 +577,7 @@ export class ArenaService {
       }
       await tx.pairHistory.create({ data: { userLow: low, userHigh: high, matchId: match.id, rated } });
       return match;
-    });
+    }, { maxWait: 10_000, timeout: 30_000 });
     await this.jobs.add("countdown-end", { matchId: created.id, jobId: `countdown-end:${created.id}` }, RULES.countdownMs, 2);
     for (const seat of created.players) {
       const opponent = created.players.find((player) => player.userId !== seat.userId);
@@ -614,7 +614,7 @@ export class ArenaService {
       }
       await tx.matchRound.update({ where: { id: round.id }, data: { status: "active", startsAt: now, endsAt: end } });
       return { wait: null as number | null, round: end };
-    });
+    }, { maxWait: 10_000, timeout: 30_000 });
     if (!endsAt) return;
     if (endsAt.wait != null) {
       await this.jobs.add("countdown-end", { matchId, jobId: `countdown-end:${matchId}:${Date.now()}` }, endsAt.wait, 2);
@@ -653,7 +653,7 @@ export class ArenaService {
       await tx.matchRound.update({ where: { id: round.id }, data: { status: "closed" } });
       await this.finalize(tx, matchId, "completed", null);
       return "final" as const;
-    });
+    }, { maxWait: 10_000, timeout: 30_000 });
     if (outcome === "early" || outcome === "wait") {
       await this.jobs.add("round-close", { matchId, roundIndex, jobId: `round-close:${matchId}:${roundIndex}:${Date.now()}` }, 1000, 2);
       return;

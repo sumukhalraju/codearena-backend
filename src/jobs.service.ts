@@ -16,7 +16,9 @@ export class JobsService implements OnModuleDestroy {
   }
 
   async add(name: string, data: Record<string, unknown>, delayMs = 0, priority = 5): Promise<void> {
-    const jobId = typeof data.jobId === "string" ? data.jobId : undefined;
+    const rawJobId = typeof data.jobId === "string" ? data.jobId : undefined;
+    // BullMQ custom job IDs cannot contain colons.
+    const jobId = rawJobId?.replace(/:/g, "-");
     const payload = { ...data };
     delete payload.jobId;
     try {
