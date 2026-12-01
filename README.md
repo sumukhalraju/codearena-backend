@@ -63,6 +63,6 @@ Free hosting steps are in the parent file `docs/18-free-deploy.md`. `render.yaml
 - Sample runs do not call the scoring function.
 - Vendor `contracts/` from the parent when the app is scaffolded. `scripts/check-contracts.ps1` in the parent fails on drift.
 
-## What is not in this repo yet
+## Deployment status
 
-There is no application code, no Dockerfile, and no language image. Milestone 0 in the parent `docs/14-delivery.md` is the health-check skeleton. The Python image should be proven in milestone 2, before code rounds are player-facing.
+The API, lobby and match flows, worker, and Piston execution path are implemented. `SANDBOX_DRIVER=docker` is also supported by the judge service, but this repository does not yet include an application Dockerfile or the four production language images. The parent `docs/18-free-deploy.md` documents the managed-service demo path and its Piston tradeoff; `docs/12-infrastructure.md` documents the intended VPS layout. Do not treat the root Compose file as a production deployment recipe until application Dockerfiles, language images, and a production Compose stack are added.
