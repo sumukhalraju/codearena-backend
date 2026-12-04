@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import Docker from "dockerode";
 import { PassThrough } from "node:stream";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigService } from "./config.service";
@@ -165,21 +165,23 @@ export class JudgeService {
   private async runDocker(language: Language, source: string, stdin: string, limits: { timeLimitMs: number; memoryLimitKb: number }): Promise<Obs> {
     const spec = languageById(language);
     const dir = await mkdtemp(join(tmpdir(), "ca-"));
+    const sourceDir = join(dir, "source");
+    const inputFile = join(dir, "stdin.txt");
     const started = Date.now();
     let container: Docker.Container | null = null;
     try {
-      await chmod(dir, 0o755);
-      await writeFile(join(dir, spec.sourceFile), source, { encoding: "utf8", mode: 0o644 });
+      await mkdir(sourceDir);
+      await chmod(sourceDir, 0o755);
+      await writeFile(join(sourceDir, spec.sourceFile), source, { encoding: "utf8", mode: 0o644 });
+      await writeFile(inputFile, stdin, { encoding: "utf8", mode: 0o644 });
       const docker = new Docker(process.platform === "win32" ? { socketPath: "//./pipe/docker_engine" } : undefined);
       const image = `codearena-lang-${language === "cpp" ? "cpp" : language}`;
       const command = spec.compile ? `${spec.compile} && ${spec.run}` : spec.run;
       container = await docker.createContainer({
         Image: image,
-        Cmd: ["sh", "-c", command],
+        Cmd: ["sh", "-c", `${command} < /run/stdin.txt`],
         User: "10000:10000",
         WorkingDir: "/work",
-        OpenStdin: true,
-        StdinOnce: true,
         HostConfig: {
           AutoRemove: false,
           NetworkMode: "none",
@@ -191,75 +193,68 @@ export class JudgeService {
           MemorySwap: limits.memoryLimitKb * 1024,
           NanoCpus: 1_000_000_000,
           Tmpfs: { "/tmp": "rw,exec,nosuid,nodev,size=64m" },
-          Binds: [`${dir}:/work:ro`],
+          Binds: [`${sourceDir}:/work:ro`, `${inputFile}:/run/stdin.txt:ro`],
         },
       });
       const runningContainer = container;
-      const attachOptions = {
-        stream: true,
-        stdin: true,
-        stdout: true,
-        stderr: true,
-        hijack: true,
-        // dockerode sends POST options as a request body unless these are split out.
-        // On a hijacked attach connection, that body is treated as the program's stdin.
-        _query: { stream: true, stdin: true, stdout: true, stderr: true },
-        _body: {},
-      } as Parameters<typeof runningContainer.attach>[0];
-      const stream = await runningContainer.attach(attachOptions);
-      const done = new Promise<Obs>((resolve, reject) => {
-        const stdout = new PassThrough();
-        const stderr = new PassThrough();
-        const outChunks: Buffer[] = [];
-        const errChunks: Buffer[] = [];
-        let outBytes = 0;
-        let outputExceeded = false;
-        let outKept = 0;
-        let errKept = 0;
-        stdout.on("data", (chunk: Buffer) => {
-          outBytes += chunk.length;
-          if (outBytes > RULES.limits.stdoutBytes && !outputExceeded) {
-            outputExceeded = true;
-            void runningContainer.kill().catch(() => undefined);
-          }
-          const remaining = RULES.limits.stdoutBytes + 1 - outKept;
-          if (remaining > 0) {
-            const kept = chunk.subarray(0, remaining);
-            outChunks.push(kept);
-            outKept += kept.length;
-          }
-        });
-        stderr.on("data", (chunk: Buffer) => {
-          const remaining = RULES.limits.stderrBytes - errKept;
-          if (remaining > 0) {
-            const kept = chunk.subarray(0, remaining);
-            errChunks.push(kept);
-            errKept += kept.length;
-          }
-        });
-        docker.modem.demuxStream(stream, stdout, stderr);
-        stream.on("end", async () => {
-          await runningContainer.wait().catch(() => undefined);
-          const inspect = await runningContainer.inspect().catch(() => null);
-          resolve({
-            stdout: Buffer.concat(outChunks).toString("utf8"),
-            stderr: Buffer.concat(errChunks).toString("utf8"),
-            code: inspect?.State.ExitCode ?? 1,
-            signal: null,
-            ms: Date.now() - started,
-            oom: Boolean(inspect?.State.OOMKilled),
-            outputLimit: outputExceeded,
-          });
-        });
-        stream.on("error", reject);
-      });
       await runningContainer.start();
-      stream.end(stdin);
       const timer = setTimeout(() => {
         void runningContainer.kill().catch(() => undefined);
       }, limits.timeLimitMs + 1000);
       let obs: Obs;
       try {
+        const stream = await runningContainer.logs({
+          follow: true,
+          stdout: true,
+          stderr: true,
+          abortSignal: AbortSignal.timeout(limits.timeLimitMs + 5000),
+        });
+        const done = new Promise<Obs>((resolve, reject) => {
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          const outChunks: Buffer[] = [];
+          const errChunks: Buffer[] = [];
+          let outBytes = 0;
+          let outputExceeded = false;
+          let outKept = 0;
+          let errKept = 0;
+          stdout.on("data", (chunk: Buffer) => {
+            outBytes += chunk.length;
+            if (outBytes > RULES.limits.stdoutBytes && !outputExceeded) {
+              outputExceeded = true;
+              void runningContainer.kill().catch(() => undefined);
+            }
+            const remaining = RULES.limits.stdoutBytes + 1 - outKept;
+            if (remaining > 0) {
+              const kept = chunk.subarray(0, remaining);
+              outChunks.push(kept);
+              outKept += kept.length;
+            }
+          });
+          stderr.on("data", (chunk: Buffer) => {
+            const remaining = RULES.limits.stderrBytes - errKept;
+            if (remaining > 0) {
+              const kept = chunk.subarray(0, remaining);
+              errChunks.push(kept);
+              errKept += kept.length;
+            }
+          });
+          docker.modem.demuxStream(stream, stdout, stderr);
+          stream.on("end", async () => {
+            await runningContainer.wait().catch(() => undefined);
+            const inspect = await runningContainer.inspect().catch(() => null);
+            resolve({
+              stdout: Buffer.concat(outChunks).toString("utf8"),
+              stderr: Buffer.concat(errChunks).toString("utf8"),
+              code: inspect?.State.ExitCode ?? 1,
+              signal: null,
+              ms: Date.now() - started,
+              oom: Boolean(inspect?.State.OOMKilled),
+              outputLimit: outputExceeded,
+            });
+          });
+          stream.on("error", reject);
+        });
         obs = await done;
       } finally {
         clearTimeout(timer);

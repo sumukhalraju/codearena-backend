@@ -517,7 +517,13 @@ export class ArenaService {
       where: { status: "queued", receivedAt: { lt: new Date(Date.now() - 15_000) } },
       take: 20,
     });
-    for (const row of queued) await this.jobs.add("judge", { submissionId: row.id, jobId: `judge:${row.id}` }, 0, 1);
+    for (const row of queued) {
+      const job = await this.jobs.queue.getJob(`judge-${row.id}`);
+      const state = await job?.getState();
+      if (state === "active" || state === "waiting" || state === "delayed" || state === "waiting-children") continue;
+      await job?.remove().catch(() => undefined);
+      await this.jobs.add("judge", { submissionId: row.id, jobId: `judge:${row.id}` }, 0, 1);
+    }
     const running = await this.prisma.submission.findMany({
       where: { status: "running", receivedAt: { lt: new Date(Date.now() - 60_000) } },
       take: 10,
@@ -529,6 +535,8 @@ export class ArenaService {
       const retry = await this.jobs.queue.getJob(`judge-retry-${row.id}`);
       const retryState = await retry?.getState();
       if (retryState === "active" || retryState === "waiting" || retryState === "delayed" || retryState === "waiting-children") continue;
+      await primary?.remove().catch(() => undefined);
+      await retry?.remove().catch(() => undefined);
       const changed = await this.prisma.submission.updateMany({ where: { id: row.id, status: "running" }, data: { status: "queued" } });
       if (changed.count === 1) await this.jobs.add("judge", { submissionId: row.id, jobId: `judge-retry:${row.id}` }, 0, 1);
     }
