@@ -10,6 +10,7 @@
     "start:worker": "node dist/worker-main.js",
     "dev": "nest start --watch",
     "dev:worker": "nest start --watch --entryFile worker-main",
+    "sandbox:build": "node scripts/build-sandbox.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "prisma:generate": "prisma generate",

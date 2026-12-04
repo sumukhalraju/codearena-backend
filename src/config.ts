@@ -23,7 +23,7 @@ const envSchema = z.object({
   BOOTSTRAP_ADMIN_PASSWORD: z.string().default(""),
   LOG_SUBMISSION_SOURCE: z.enum(["true", "false"]).default("false"),
   EMBED_WORKER: z.enum(["true", "false"]).default("true"),
-  SANDBOX_DRIVER: z.enum(["piston", "docker"]).default("piston"),
+  SANDBOX_DRIVER: z.enum(["piston", "docker"]).default("docker"),
   PISTON_URL: z.string().default("https://emkc.org"),
   SEED_DEMO_PACK: z.enum(["true", "false"]).default("true"),
 });

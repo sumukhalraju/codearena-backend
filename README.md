@@ -30,7 +30,7 @@ Migrations are a one-shot command, not something the API runs on boot.
 
 This repo is one NestJS package so a free Render web service can build it with one command. Domain rules live in `src/domain`. HTTP and the worker share `src/arena.service.ts`. `EMBED_WORKER=true` (the default) starts the matcher and the judge inside the API process. Set it to `false` and run `pnpm start:worker` when you have a second machine.
 
-`SANDBOX_DRIVER=piston` sends source to the public Piston API. `SANDBOX_DRIVER=docker` uses the container flags from the parent judge doc and needs the local language images.
+Local development uses `SANDBOX_DRIVER=docker`. Build the four isolated language images with `pnpm sandbox:build` before starting the API. The Docker driver needs Docker Desktop or Docker Engine available to the API process. `SANDBOX_DRIVER=piston` sends source to `PISTON_URL`; the public `https://emkc.org` endpoint now requires authorization, and this client does not send an authorization token. Use a self-hosted Piston endpoint for that driver.
 
 The worked scoring example is `src/domain/rules.test.ts`. If that test and the parent doc disagree, `contracts/constants.json` and the doc win.
 
@@ -39,6 +39,7 @@ The worked scoring example is `src/domain/rules.test.ts`. If that test and the p
 ```powershell
 Copy-Item .env.example .env
 pnpm install
+pnpm sandbox:build
 pnpm db:migrate
 pnpm dev
 ```
@@ -65,4 +66,4 @@ Free hosting steps are in the parent file `docs/18-free-deploy.md`. `render.yaml
 
 ## Deployment status
 
-The API, lobby and match flows, worker, and Piston execution path are implemented. `SANDBOX_DRIVER=docker` is also supported by the judge service, but this repository does not yet include an application Dockerfile or the four production language images. The parent `docs/18-free-deploy.md` documents the managed-service demo path and its Piston tradeoff; `docs/12-infrastructure.md` documents the intended VPS layout. Do not treat the root Compose file as a production deployment recipe until application Dockerfiles, language images, and a production Compose stack are added.
+The API, lobby and match flows, worker, Piston integration, and isolated Docker judge are implemented. The four language image definitions live in `sandbox/images` and are built locally by `pnpm sandbox:build`. The repository still does not include an application Dockerfile or production Compose stack. The parent `docs/18-free-deploy.md` explains the managed-service Piston requirement; `docs/12-infrastructure.md` documents the intended VPS layout. Do not treat the root Compose file as a production deployment recipe until application Dockerfiles and a production Compose stack are added.

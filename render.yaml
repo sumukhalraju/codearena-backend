@@ -24,7 +24,7 @@ services:
       - key: MAIL_MODE
         value: log
       - key: PISTON_URL
-        value: https://emkc.org
+        sync: false
       - key: DATABASE_URL
         sync: false
       - key: REDIS_URL
