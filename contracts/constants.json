@@ -38,7 +38,7 @@
       "type": "syntax",
       "title": "Find Syntax Error",
       "interaction": "edit_code",
-      "durationMs": 90000,
+      "durationMs": 45000,
       "maxGradedSubmissions": 6,
       "maxSampleRuns": 20,
       "sampleRunCooldownMs": 5000
@@ -48,7 +48,7 @@
       "type": "predict",
       "title": "Predict Output",
       "interaction": "choose_answer",
-      "durationMs": 40000,
+      "durationMs": 30000,
       "maxGradedSubmissions": 1,
       "optionCount": 4
     },
@@ -57,7 +57,7 @@
       "type": "logic",
       "title": "Find Logical Error",
       "interaction": "choose_answer",
-      "durationMs": 50000,
+      "durationMs": 30000,
       "maxGradedSubmissions": 1,
       "optionCount": 4
     },
@@ -66,7 +66,7 @@
       "type": "fix",
       "title": "Fix the Code",
       "interaction": "edit_code",
-      "durationMs": 180000,
+      "durationMs": 60000,
       "maxGradedSubmissions": 10,
       "maxSampleRuns": 30,
       "sampleRunCooldownMs": 5000

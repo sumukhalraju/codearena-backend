@@ -22,18 +22,18 @@ describe("rounding", () => {
 
 describe("the worked match", () => {
   it("scores every cell from the rulebook", () => {
-    expect(codeRoundScore(30000, 90000, 1)).toBe(67);
-    expect(choiceRoundScore(10000, 40000, true)).toBe(83);
-    expect(choiceRoundScore(10000, 40000, false)).toBe(0);
-    expect(choiceRoundScore(25000, 50000, true)).toBe(65);
-    expect(codeRoundScore(60000, 180000, 0)).toBe(77);
-    expect(codeRoundScore(120000, 180000, 2)).toBe(33);
+    expect(codeRoundScore(15000, 45000, 1)).toBe(67);
+    expect(choiceRoundScore(7500, 30000, true)).toBe(83);
+    expect(choiceRoundScore(7500, 30000, false)).toBe(0);
+    expect(choiceRoundScore(15000, 30000, true)).toBe(65);
+    expect(codeRoundScore(20000, 60000, 0)).toBe(77);
+    expect(codeRoundScore(40000, 60000, 2)).toBe(33);
   });
 
   it("uses the speed boundaries", () => {
-    expect(speedScore(0, 90000)).toBe(100);
-    expect(speedScore(90000, 90000)).toBe(30);
-    expect(codeRoundScore(0, 90000, 20)).toBe(1);
+    expect(speedScore(0, 45000)).toBe(100);
+    expect(speedScore(45000, 45000)).toBe(30);
+    expect(codeRoundScore(0, 45000, 20)).toBe(1);
   });
 });
 
