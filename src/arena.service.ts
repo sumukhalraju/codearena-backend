@@ -43,6 +43,8 @@ type Snap = {
   hidden: Array<{ ordinal: number; input: string; expectedOutput: string }>;
 };
 
+type ProblemWithTests = PrismaTypes.ProblemGetPayload<{ include: { tests: true } }>;
+
 type SubmitBody = {
   roundIndex: number;
   kind: "graded" | "sample";
@@ -278,6 +280,7 @@ export class ArenaService {
 
   async submit(userId: string, matchId: string, key: string, body: SubmitBody) {
     if (!UUID.test(key)) throw new ApiError(422, "VALIDATION", "Idempotency-Key must be a UUID.");
+    const receivedAt = new Date();
     const requestHash = createHash("sha256").update(JSON.stringify(body)).digest("hex");
     const replay = await this.readIdempotent(userId, key, requestHash);
     if (replay) return replay;
@@ -294,29 +297,50 @@ export class ArenaService {
         if (match.status !== "live") throw new ApiError(409, "MATCH_NOT_ACTIVE", "This match is not accepting answers.");
         const round = match.rounds.find((item) => item.roundIndex === body.roundIndex);
         const spec = ROUND_BY_INDEX[body.roundIndex];
-        if (!round || !spec || round.status !== "active" || !round.endsAt || round.endsAt.getTime() < Date.now()) {
+        if (!round || !spec || round.status !== "active" || !round.endsAt || round.endsAt.getTime() < receivedAt.getTime()) {
           throw new ApiError(409, "ROUND_CLOSED", "That round is closed.");
         }
-        const snap = asSnap(round.snapshot);
+        let challenge = await tx.matchPlayerChallenge.findFirst({
+          where: { matchId, roundIndex: body.roundIndex, userId },
+          orderBy: { ordinal: "desc" },
+        });
+        if (!challenge) {
+          challenge = await tx.matchPlayerChallenge.create({
+            data: {
+              matchId,
+              roundIndex: body.roundIndex,
+              userId,
+              ordinal: 1,
+              problemId: round.problemId,
+              snapshot: round.snapshot as unknown as Prisma.InputJsonValue,
+              presentedAt: round.startsAt ?? new Date(),
+            },
+          });
+        }
+        if (challenge.completedAt) throw new ApiError(409, "QUESTION_COMPLETE", "This question is complete.");
+        const snap = asSnap(challenge.snapshot);
         const choice = spec.interaction === "choose_answer";
         if (choice && body.kind === "sample") throw new ApiError(422, "VALIDATION", "Choice rounds have no sample run.");
         if (choice && !body.optionId) throw new ApiError(422, "VALIDATION", "Choose an option.");
         if (!choice && (!body.source || !body.language)) throw new ApiError(422, "VALIDATION", "Send source and language.");
         if (!choice && body.language !== match.language) throw new ApiError(422, "VALIDATION", "Use the match language.");
         if (body.source && body.source.length > RULES.limits.sourceBytes) throw new ApiError(422, "VALIDATION", "Source is too long.");
-        await this.assertQuota(tx, userId, matchId, body, spec);
+        await this.assertQuota(tx, userId, matchId, body, spec, challenge.id);
         if (choice) {
           const correct = body.optionId === snap.correctOptionId;
-          const timeUsed = Math.max(0, Date.now() - (round.startsAt?.getTime() ?? Date.now()));
+          const now = new Date();
+          const timeUsed = Math.max(0, receivedAt.getTime() - challenge.presentedAt.getTime());
           const score = choiceRoundScore(timeUsed, round.durationMs, correct);
           const submission = await tx.submission.create({
             data: {
               matchId,
               roundIndex: body.roundIndex,
               userId,
+              challengeId: challenge.id,
               kind: "graded",
               language: match.language,
               optionId: body.optionId,
+              receivedAt,
               status: "judged",
               verdict: correct ? "accepted" : "wrong_answer",
               counted: true,
@@ -324,11 +348,31 @@ export class ArenaService {
               idempotencyKey: key,
             },
           });
-          await tx.roundScore.upsert({
-            where: { matchId_roundIndex_userId: { matchId, roundIndex: body.roundIndex, userId } },
-            create: { matchId, roundIndex: body.roundIndex, userId, correct, score, timeUsedMs: correct ? timeUsed : null, wrongAttempts: correct ? 0 : 1, selectedOptionId: body.optionId },
-            update: {},
+          await tx.matchPlayerChallenge.update({
+            where: { id: challenge.id },
+            data: { completedAt: now, solvedAt: correct ? now : null, score: correct ? score : 0 },
           });
+          const previousScore = await tx.roundScore.findUnique({
+            where: { matchId_roundIndex_userId: { matchId, roundIndex: body.roundIndex, userId } },
+          });
+          if (previousScore) {
+            await tx.roundScore.update({
+              where: { matchId_roundIndex_userId: { matchId, roundIndex: body.roundIndex, userId } },
+              data: {
+                correct: previousScore.correct || correct,
+                score: { increment: correct ? score : 0 },
+                timeUsedMs: correct && (previousScore.timeUsedMs == null || timeUsed < previousScore.timeUsedMs) ? timeUsed : previousScore.timeUsedMs,
+                wrongAttempts: { increment: correct ? 0 : 1 },
+              },
+            });
+          } else {
+            await tx.roundScore.create({
+              data: { matchId, roundIndex: body.roundIndex, userId, correct, score: correct ? score : 0, timeUsedMs: correct ? timeUsed : null, wrongAttempts: correct ? 0 : 1, selectedOptionId: body.optionId },
+            });
+          }
+          if (correct && now.getTime() < (round.endsAt?.getTime() ?? 0)) {
+            await this.assignNextChallenge(tx, matchId, userId, match.language, match.difficulty, round, challenge.ordinal, now);
+          }
           await this.refreshTotals(tx, matchId);
           const payload = { submissionId: submission.id, status: "judged", kind: "graded", verdict: submission.verdict, counted: true, score, correct };
           await tx.idempotencyKey.create({ data: { userId, key, requestHash, responseCode: 200, responseBody: payload } });
@@ -339,9 +383,11 @@ export class ArenaService {
             matchId,
             roundIndex: body.roundIndex,
             userId,
+            challengeId: challenge.id,
             kind: body.kind,
             language: match.language,
             sourceText: body.source,
+            receivedAt,
             status: "queued",
             idempotencyKey: key,
           },
@@ -389,13 +435,16 @@ export class ArenaService {
     const presence = await this.redis.client.mget(`presence:${you.userId}`, `presence:${opponent.userId}`);
     const round = currentRound(match);
     const spec = round ? ROUND_BY_INDEX[round.roundIndex] : undefined;
-    const snap = round ? asSnap(round.snapshot) : null;
+    const challenge = round
+      ? match.challenges.filter((item) => item.userId === userId && item.roundIndex === round.roundIndex).sort((a, b) => b.ordinal - a.ordinal)[0]
+      : undefined;
+    const snap = challenge ? asSnap(challenge.snapshot) : round ? asSnap(round.snapshot) : null;
     const mine = match.submissions.filter((item) => item.userId === userId && (!round || item.roundIndex === round.roundIndex));
     const gradedUsed = round
-      ? match.submissions.filter((item) => item.userId === userId && item.roundIndex === round.roundIndex && item.kind === "graded" && item.verdict !== "internal_error" && item.status !== "error").length
+      ? match.submissions.filter((item) => item.challengeId === challenge?.id && item.kind === "graded" && item.verdict !== "internal_error" && item.status !== "error").length
       : 0;
     const samplesUsed = round
-      ? match.submissions.filter((item) => item.userId === userId && item.roundIndex === round.roundIndex && item.kind === "sample").length
+      ? match.submissions.filter((item) => item.challengeId === challenge?.id && item.kind === "sample").length
       : 0;
     const yourScore = round ? match.scores.find((score) => score.userId === userId && score.roundIndex === round.roundIndex) : undefined;
     const theirScore = round ? match.scores.find((score) => score.userId === opponent.userId && score.roundIndex === round.roundIndex) : undefined;
@@ -426,10 +475,13 @@ export class ArenaService {
         status: round.status === "intermission" ? "intermission" : round.status,
         startsAt: round.startsAt?.toISOString() ?? null,
         endsAt: round.endsAt?.toISOString() ?? null,
+        challengeOrdinal: challenge?.ordinal ?? 1,
+        roundScore: yourScore?.score ?? 0,
+        challengeSolved: challenge?.solvedAt != null,
         promptMd: snap.promptMd,
         starterCode: snap.starterCode,
         options: choice ? snap.options : null,
-        submissionsRemaining: Math.max(0, spec.maxGradedSubmissions - gradedUsed),
+        submissionsRemaining: challenge?.completedAt ? 0 : Math.max(0, spec.maxGradedSubmissions - gradedUsed),
         sampleRunsRemaining: choice ? null : Math.max(0, (spec.maxSampleRuns ?? 0) - samplesUsed),
       } : null,
       yourSubmissions: mine.map((item) => ({
@@ -578,23 +630,7 @@ export class ArenaService {
         include: { players: { include: { user: true } } },
       });
       for (const item of picked) {
-        const tests = item.problem.tests.slice().sort((a, b) => a.ordinal - b.ordinal);
-        const snapshot: Snap = {
-          problemId: item.problem.id,
-          slug: item.problem.slug,
-          roundType: item.problem.roundType,
-          language: item.problem.language,
-          title: item.problem.title,
-          promptMd: item.problem.promptMd,
-          starterCode: item.problem.starterCode,
-          explanationMd: item.problem.explanationMd,
-          options: Array.isArray(item.problem.options) ? item.problem.options as Snap["options"] : null,
-          correctOptionId: item.problem.correctOptionId,
-          timeLimitMs: item.problem.timeLimitMs,
-          memoryLimitKb: item.problem.memoryLimitKb,
-          samples: tests.filter((test) => test.visibility === "sample").map((test) => ({ ordinal: test.ordinal, input: test.inputText, expectedOutput: test.expectedOutput })),
-          hidden: tests.filter((test) => test.visibility === "hidden").map((test) => ({ ordinal: test.ordinal, input: test.inputText, expectedOutput: test.expectedOutput })),
-        };
+        const snapshot = snapshotFromProblem(item.problem);
         await tx.matchRound.create({
           data: {
             matchId: match.id,
@@ -631,7 +667,7 @@ export class ArenaService {
   private async openRound(matchId: string, index: number): Promise<void> {
     const endsAt = await this.prisma.$transaction(async (tx) => {
       await lockMatch(tx, matchId);
-      const match = await tx.match.findUnique({ where: { id: matchId }, include: { rounds: true } });
+      const match = await tx.match.findUnique({ where: { id: matchId }, include: { rounds: true, players: true } });
       if (!match || match.status === "final" || match.status === "void") return null;
       if (index === 1 && match.status === "countdown" && match.countdownEndsAt && match.countdownEndsAt.getTime() > Date.now() + 250) {
         return { wait: match.countdownEndsAt.getTime() - Date.now(), round: null as null };
@@ -648,6 +684,21 @@ export class ArenaService {
         await tx.match.update({ where: { id: matchId }, data: { currentRound: index } });
       }
       await tx.matchRound.update({ where: { id: round.id }, data: { status: "active", startsAt: now, endsAt: end } });
+      for (const player of match.players) {
+        await tx.matchPlayerChallenge.upsert({
+          where: { matchId_roundIndex_userId_ordinal: { matchId, roundIndex: index, userId: player.userId, ordinal: 1 } },
+          create: {
+            matchId,
+            roundIndex: index,
+            userId: player.userId,
+            ordinal: 1,
+            problemId: round.problemId,
+            snapshot: round.snapshot as unknown as Prisma.InputJsonValue,
+            presentedAt: now,
+          },
+          update: {},
+        });
+      }
       return { wait: null as number | null, round: end };
     }, { maxWait: 10_000, timeout: 30_000 });
     if (!endsAt) return;
@@ -656,7 +707,7 @@ export class ArenaService {
       return;
     }
     if (endsAt.round) {
-      await this.jobs.add("round-close", { matchId, roundIndex: index, jobId: `round-close:${matchId}:${index}` }, endsAt.round.getTime() - Date.now() + RULES.judgeGraceMs, 2);
+      await this.jobs.add("round-close", { matchId, roundIndex: index, jobId: `round-close:${matchId}:${index}` }, endsAt.round.getTime() - Date.now(), 2);
     }
     await this.pushSnapshots(matchId, "round-start", index);
   }
@@ -669,19 +720,34 @@ export class ArenaService {
       const round = match.rounds.find((item) => item.roundIndex === roundIndex);
       if (!round || round.status === "closed" || round.status === "pending") return "skip" as const;
       if (round.status === "active" && round.endsAt && round.endsAt.getTime() > Date.now() + 250) return "early" as const;
-      const pending = await tx.submission.count({ where: { matchId, roundIndex, status: { in: ["queued", "running"] } } });
+      const pending = await tx.submission.count({ where: { matchId, roundIndex, kind: "graded", status: { in: ["queued", "running"] } } });
       if (pending > 0 && round.endsAt && Date.now() < round.endsAt.getTime() + RULES.judgeGraceMs) return "wait" as const;
       if (pending > 0) {
         await tx.submission.updateMany({
-          where: { matchId, roundIndex, status: { in: ["queued", "running"] } },
+          where: { matchId, roundIndex, kind: "graded", status: { in: ["queued", "running"] } },
           data: { status: "error", verdict: "internal_error", judgedAt: new Date() },
         });
       }
       for (const player of match.players) {
         const has = match.scores.some((score) => score.userId === player.userId && score.roundIndex === roundIndex);
+        const wrongAttempts = await tx.submission.count({
+          where: {
+            matchId,
+            roundIndex,
+            userId: player.userId,
+            kind: "graded",
+            status: "judged",
+            verdict: { notIn: ["accepted", "internal_error"] },
+          },
+        });
         if (!has) {
           await tx.roundScore.create({
-            data: { matchId, roundIndex, userId: player.userId, correct: false, score: 0, wrongAttempts: 0 },
+            data: { matchId, roundIndex, userId: player.userId, correct: false, score: 0, wrongAttempts },
+          });
+        } else {
+          await tx.roundScore.update({
+            where: { matchId_roundIndex_userId: { matchId, roundIndex, userId: player.userId } },
+            data: { wrongAttempts },
           });
         }
       }
@@ -758,7 +824,10 @@ export class ArenaService {
     if (!submission?.sourceText || !isLanguage(submission.language)) return;
     const round = await this.prisma.matchRound.findUnique({ where: { matchId_roundIndex: { matchId: submission.matchId, roundIndex: submission.roundIndex } } });
     if (!round) return;
-    const snap = asSnap(round.snapshot);
+    const challenge = submission.challengeId
+      ? await this.prisma.matchPlayerChallenge.findUnique({ where: { id: submission.challengeId } })
+      : null;
+    const snap = challenge ? asSnap(challenge.snapshot) : asSnap(round.snapshot);
     const cases: JudgeCase[] = submission.kind === "sample"
       ? snap.samples.map((test) => ({ ...test, visibility: "sample" as const }))
       : [
@@ -772,11 +841,23 @@ export class ArenaService {
     await this.redis.client.set(`submeta:${submission.id}`, JSON.stringify({ compileStderr: outcome.compileStderr, sampleExcerpt: outcome.sampleExcerpt }), "EX", 86_400);
     const internal = outcome.verdict === "internal_error";
     let score: number | null = null;
+    let counted = false;
     const applied = await this.prisma.$transaction(async (tx) => {
       await lockMatch(tx, submission.matchId);
       const fresh = await tx.submission.findUnique({ where: { id: submission.id } });
-      const match = await tx.match.findUnique({ where: { id: submission.matchId }, select: { status: true } });
+      const match = await tx.match.findUnique({ where: { id: submission.matchId }, select: { status: true, language: true, difficulty: true } });
       if (!fresh || fresh.status !== "running" || match?.status !== "live") return false;
+      const challengeState = fresh.challengeId
+        ? await tx.matchPlayerChallenge.findUnique({ where: { id: fresh.challengeId } })
+        : null;
+      counted = Boolean(
+        submission.kind === "graded" &&
+        outcome.verdict === "accepted" &&
+        challengeState &&
+        !challengeState.completedAt &&
+        round.endsAt &&
+        submission.receivedAt.getTime() <= round.endsAt.getTime(),
+      );
       await tx.submission.update({
         where: { id: submission.id },
         data: {
@@ -785,7 +866,7 @@ export class ArenaService {
           testsPassed: outcome.testsPassed,
           testsTotal: outcome.testsTotal,
           judgedAt: new Date(),
-          counted: submission.kind === "graded" && outcome.verdict === "accepted",
+          counted,
         },
       });
       await tx.submissionTest.createMany({
@@ -799,20 +880,22 @@ export class ArenaService {
         })),
         skipDuplicates: true,
       });
-      if (submission.kind === "graded" && outcome.verdict === "accepted" && round.startsAt) {
+      if (counted && challengeState) {
         const wrong = await tx.submission.count({
           where: {
-            matchId: submission.matchId,
-            roundIndex: submission.roundIndex,
-            userId: submission.userId,
+            challengeId: challengeState.id,
             kind: "graded",
             id: { not: submission.id },
             receivedAt: { lt: submission.receivedAt },
             verdict: { notIn: ["accepted", "internal_error"] },
           },
         });
-        const timeUsed = Math.max(0, submission.receivedAt.getTime() - round.startsAt.getTime());
+        const timeUsed = Math.max(0, submission.receivedAt.getTime() - challengeState.presentedAt.getTime());
         score = codeRoundScore(timeUsed, round.durationMs, wrong);
+        await tx.matchPlayerChallenge.update({
+          where: { id: challengeState.id },
+          data: { completedAt: new Date(), solvedAt: new Date(), score },
+        });
         const existing = await tx.roundScore.findUnique({
           where: { matchId_roundIndex_userId: { matchId: submission.matchId, roundIndex: submission.roundIndex, userId: submission.userId } },
         });
@@ -820,14 +903,19 @@ export class ArenaService {
           await tx.roundScore.create({
             data: { matchId: submission.matchId, roundIndex: submission.roundIndex, userId: submission.userId, correct: true, score, timeUsedMs: timeUsed, wrongAttempts: wrong },
           });
-        } else if (
-          submission.receivedAt.getTime() <= (round.endsAt?.getTime() ?? submission.receivedAt.getTime()) &&
-          (!existing.correct || timeUsed < (existing.timeUsedMs ?? Number.POSITIVE_INFINITY))
-        ) {
+        } else {
           await tx.roundScore.update({
             where: { matchId_roundIndex_userId: { matchId: submission.matchId, roundIndex: submission.roundIndex, userId: submission.userId } },
-            data: { correct: true, score, timeUsedMs: timeUsed, wrongAttempts: wrong },
+            data: {
+              correct: true,
+              score: { increment: score },
+              timeUsedMs: existing.timeUsedMs == null || timeUsed < existing.timeUsedMs ? timeUsed : existing.timeUsedMs,
+              wrongAttempts: { increment: wrong },
+            },
           });
+        }
+        if (round.endsAt && Date.now() < round.endsAt.getTime()) {
+          await this.assignNextChallenge(tx, submission.matchId, submission.userId, match.language, match.difficulty, round, challengeState.ordinal, new Date());
         }
         await this.refreshTotals(tx, submission.matchId);
       }
@@ -840,7 +928,7 @@ export class ArenaService {
       kind: submission.kind,
       status: internal ? "error" : "judged",
       verdict: outcome.verdict,
-      counted: submission.kind === "graded" && outcome.verdict === "accepted",
+      counted,
       testsPassed: outcome.testsPassed,
       testsTotal: outcome.testsTotal,
       score,
@@ -993,19 +1081,71 @@ export class ArenaService {
     return picked;
   }
 
-  private async assertQuota(tx: Tx, userId: string, matchId: string, body: SubmitBody, spec: (typeof RULES.rounds)[number]): Promise<void> {
+  private async assignNextChallenge(
+    tx: Tx,
+    matchId: string,
+    userId: string,
+    language: string,
+    difficulty: string,
+    round: { roundIndex: number; roundType: string },
+    previousOrdinal: number,
+    presentedAt: Date,
+  ): Promise<boolean> {
+    const used = await tx.matchPlayerChallenge.findMany({
+      where: { matchId, roundIndex: round.roundIndex, userId },
+      select: { problemId: true },
+    });
+    const usedIds = used.map((item) => item.problemId);
+    const recent = await tx.seenProblem.findMany({
+      where: { userId },
+      orderBy: { seenAt: "desc" },
+      take: RULES.matchmaking.avoidRecentProblems,
+      select: { problemId: true },
+    });
+    const notIn = [...new Set([...usedIds, ...recent.map((item) => item.problemId)])];
+    let candidates = await tx.problem.findMany({
+      where: { language, difficulty, roundType: round.roundType, isPublished: true, ...(notIn.length ? { id: { notIn } } : {}) },
+      include: { tests: true },
+      take: 100,
+    });
+    if (!candidates.length) {
+      candidates = await tx.problem.findMany({
+        where: { language, difficulty, roundType: round.roundType, isPublished: true, ...(usedIds.length ? { id: { notIn: usedIds } } : {}) },
+        include: { tests: true },
+        take: 100,
+      });
+    }
+    if (!candidates.length) return false;
+    const problem = candidates[randomBytes(4).readUInt32BE(0) % candidates.length]!;
+    const snapshot = snapshotFromProblem(problem);
+    await tx.matchPlayerChallenge.create({
+      data: {
+        matchId,
+        roundIndex: round.roundIndex,
+        userId,
+        ordinal: previousOrdinal + 1,
+        problemId: problem.id,
+        snapshot: snapshot as unknown as Prisma.InputJsonValue,
+        presentedAt,
+      },
+    });
+    await tx.seenProblem.create({ data: { userId, problemId: problem.id, matchId } });
+    return true;
+  }
+
+  private async assertQuota(tx: Tx, userId: string, matchId: string, body: SubmitBody, spec: (typeof RULES.rounds)[number], challengeId: string): Promise<void> {
     if (body.kind === "graded") {
       await rateLimit(this.redis.client, `rl:graded:${userId}`, RULES.rateLimits.gradedSubmissionsPerUserPerMin, 60);
       const used = await tx.submission.count({
-        where: { matchId, roundIndex: body.roundIndex, userId, kind: "graded", status: { not: "error" }, NOT: { verdict: "internal_error" } },
+        where: { matchId, challengeId, userId, kind: "graded", status: { not: "error" }, NOT: { verdict: "internal_error" } },
       });
-      if (used >= spec.maxGradedSubmissions) throw new ApiError(409, "SUBMISSION_QUOTA", "No graded submissions left for this round.");
+      if (used >= spec.maxGradedSubmissions) throw new ApiError(409, "SUBMISSION_QUOTA", "No graded submissions left for this question.");
     } else {
       await rateLimit(this.redis.client, `rl:sample:${userId}`, RULES.rateLimits.sampleRunsPerUserPerMin, 60);
-      const used = await tx.submission.count({ where: { matchId, roundIndex: body.roundIndex, userId, kind: "sample" } });
+      const used = await tx.submission.count({ where: { challengeId, userId, kind: "sample" } });
       if (used >= (spec.maxSampleRuns ?? 0)) throw new ApiError(409, "SUBMISSION_QUOTA", "No sample runs left for this round.");
       const last = await tx.submission.findFirst({
-        where: { matchId, roundIndex: body.roundIndex, userId, kind: "sample" },
+        where: { challengeId, userId, kind: "sample" },
         orderBy: { receivedAt: "desc" },
       });
       const cooldown = spec.sampleRunCooldownMs ?? 0;
@@ -1085,6 +1225,7 @@ export class ArenaService {
       include: {
         players: { include: { user: true } },
         rounds: { orderBy: { roundIndex: "asc" } },
+        challenges: true,
         scores: true,
         submissions: { orderBy: { receivedAt: "asc" } },
       },
@@ -1212,7 +1353,7 @@ export class ArenaService {
 }
 
 type Loaded = PrismaTypes.MatchGetPayload<{
-  include: { players: { include: { user: true } }; rounds: true; scores: true; submissions: true };
+  include: { players: { include: { user: true } }; rounds: true; challenges: true; scores: true; submissions: true };
 }>;
 
 const lobbyInclude = { host: true, players: { include: { user: true } }, match: true } satisfies Prisma.LobbyInclude;
@@ -1251,6 +1392,26 @@ function asSnap(value: Prisma.JsonValue): Snap {
   return value as Snap;
 }
 
+function snapshotFromProblem(problem: ProblemWithTests): Snap {
+  const tests = problem.tests.slice().sort((a, b) => a.ordinal - b.ordinal);
+  return {
+    problemId: problem.id,
+    slug: problem.slug,
+    roundType: problem.roundType,
+    language: problem.language,
+    title: problem.title,
+    promptMd: problem.promptMd,
+    starterCode: problem.starterCode,
+    explanationMd: problem.explanationMd,
+    options: Array.isArray(problem.options) ? problem.options as Snap["options"] : null,
+    correctOptionId: problem.correctOptionId,
+    timeLimitMs: problem.timeLimitMs,
+    memoryLimitKb: problem.memoryLimitKb,
+    samples: tests.filter((test) => test.visibility === "sample").map((test) => ({ ordinal: test.ordinal, input: test.inputText, expectedOutput: test.expectedOutput })),
+    hidden: tests.filter((test) => test.visibility === "hidden").map((test) => ({ ordinal: test.ordinal, input: test.inputText, expectedOutput: test.expectedOutput })),
+  };
+}
+
 function currentRound(match: Loaded) {
   if (match.status === "countdown" || match.status === "void") return null;
   const active = match.rounds.find((round) => round.status === "active" || round.status === "intermission");
@@ -1260,9 +1421,12 @@ function currentRound(match: Loaded) {
 
 function progressOf(userId: string, roundIndex: number, match: Loaded): "solving" | "judging" | "correct" | "wrong" {
   const score = match.scores.find((item) => item.userId === userId && item.roundIndex === roundIndex);
-  if (score?.correct) return "correct";
-  if (score && !score.correct) return "wrong";
-  const graded = match.submissions.filter((item) => item.userId === userId && item.roundIndex === roundIndex && item.kind === "graded");
+  const challenge = match.challenges
+    .filter((item) => item.userId === userId && item.roundIndex === roundIndex)
+    .sort((a, b) => b.ordinal - a.ordinal)[0];
+  if (!challenge) return score?.correct ? "correct" : "solving";
+  if (challenge.completedAt) return score?.correct ? "correct" : "wrong";
+  const graded = match.submissions.filter((item) => item.challengeId === challenge.id && item.kind === "graded");
   const latest = graded[graded.length - 1];
   if (!latest) return "solving";
   if (latest.status === "queued" || latest.status === "running") return "judging";

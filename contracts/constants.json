@@ -73,7 +73,7 @@
     }
   ],
   "countdownMs": 3000,
-  "intermissionMs": 5000,
+  "intermissionMs": 2000,
   "judgeGraceMs": 30000,
   "disconnect": {
     "clientHeartbeatMs": 5000,

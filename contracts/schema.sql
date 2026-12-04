@@ -143,7 +143,7 @@ CREATE TABLE match_players (
   seat integer NOT NULL CHECK (seat IN (1, 2)),
   rating_before integer NOT NULL,
   rating_after integer,
-  total_score integer NOT NULL DEFAULT 0 CHECK (total_score BETWEEN 0 AND 400),
+  total_score integer NOT NULL DEFAULT 0 CHECK (total_score >= 0),
   total_correct_time_ms integer NOT NULL DEFAULT 0 CHECK (total_correct_time_ms >= 0),
   outcome text CHECK (outcome IS NULL OR outcome IN ('win', 'loss', 'draw')),
   last_disconnected_at timestamptz,
@@ -169,12 +169,34 @@ CREATE TABLE match_rounds (
   UNIQUE (match_id, round_index)
 );
 
+CREATE TABLE match_player_challenges (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  match_id uuid NOT NULL,
+  round_index integer NOT NULL,
+  user_id uuid NOT NULL,
+  ordinal integer NOT NULL CHECK (ordinal > 0),
+  problem_id uuid NOT NULL REFERENCES problems (id),
+  snapshot jsonb NOT NULL,
+  presented_at timestamptz NOT NULL,
+  completed_at timestamptz,
+  solved_at timestamptz,
+  score integer NOT NULL DEFAULT 0 CHECK (score >= 0),
+  FOREIGN KEY (match_id) REFERENCES matches (id) ON DELETE CASCADE,
+  FOREIGN KEY (match_id, round_index) REFERENCES match_rounds (match_id, round_index) ON DELETE CASCADE,
+  FOREIGN KEY (match_id, user_id) REFERENCES match_players (match_id, user_id) ON DELETE CASCADE,
+  UNIQUE (match_id, round_index, user_id, ordinal),
+  UNIQUE (match_id, round_index, user_id, problem_id)
+);
+
+CREATE INDEX match_player_challenges_current_idx
+  ON match_player_challenges (match_id, round_index, user_id, ordinal DESC);
+
 CREATE TABLE round_scores (
   match_id uuid NOT NULL REFERENCES matches (id) ON DELETE CASCADE,
   round_index integer NOT NULL CHECK (round_index BETWEEN 1 AND 4),
   user_id uuid NOT NULL REFERENCES users (id),
   correct boolean NOT NULL,
-  score integer NOT NULL CHECK (score BETWEEN 0 AND 100),
+  score integer NOT NULL CHECK (score >= 0),
   time_used_ms integer CHECK (time_used_ms IS NULL OR time_used_ms >= 0),
   wrong_attempts integer NOT NULL DEFAULT 0 CHECK (wrong_attempts >= 0),
   selected_option_id text,
@@ -186,6 +208,7 @@ CREATE TABLE submissions (
   match_id uuid NOT NULL REFERENCES matches (id) ON DELETE CASCADE,
   round_index integer NOT NULL CHECK (round_index BETWEEN 1 AND 4),
   user_id uuid NOT NULL REFERENCES users (id),
+  challenge_id uuid REFERENCES match_player_challenges (id) ON DELETE SET NULL,
   kind text NOT NULL CHECK (kind IN ('graded', 'sample')),
   language text NOT NULL CHECK (language IN ('c', 'cpp', 'python', 'javascript')),
   source_text text,

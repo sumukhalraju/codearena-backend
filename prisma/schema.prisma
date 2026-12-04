@@ -105,6 +105,7 @@ model Problem {
   author            User?     @relation("authored", fields: [createdBy], references: [id])
   tests             TestCase[]
   rounds            MatchRound[]
+  playerChallenges  MatchPlayerChallenge[]
   seen              SeenProblem[]
 
   @@map("problems")
@@ -140,6 +141,7 @@ model Match {
   winner           User?     @relation("winner", fields: [winnerUserId], references: [id])
   players          MatchPlayer[]
   rounds           MatchRound[]
+  challenges       MatchPlayerChallenge[]
   submissions      Submission[]
   scores           RoundScore[]
   ratingEvents     RatingEvent[]
@@ -163,6 +165,7 @@ model MatchPlayer {
   forfeit              Boolean   @default(false)
   match                Match     @relation(fields: [matchId], references: [id], onDelete: Cascade)
   user                 User      @relation(fields: [userId], references: [id])
+  challenges           MatchPlayerChallenge[]
 
   @@id([matchId, userId])
   @@unique([matchId, seat])
@@ -183,9 +186,34 @@ model MatchRound {
   status              String
   match               Match     @relation(fields: [matchId], references: [id], onDelete: Cascade)
   problem             Problem   @relation(fields: [problemId], references: [id])
+  challenges          MatchPlayerChallenge[]
 
   @@unique([matchId, roundIndex])
   @@map("match_rounds")
+}
+
+model MatchPlayerChallenge {
+  id          String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  matchId     String       @map("match_id") @db.Uuid
+  roundIndex  Int          @map("round_index")
+  userId      String       @map("user_id") @db.Uuid
+  ordinal     Int
+  problemId   String       @map("problem_id") @db.Uuid
+  snapshot    Json
+  presentedAt DateTime     @map("presented_at")
+  completedAt DateTime?    @map("completed_at")
+  solvedAt    DateTime?    @map("solved_at")
+  score       Int          @default(0)
+  match       Match        @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  player      MatchPlayer  @relation(fields: [matchId, userId], references: [matchId, userId], onDelete: Cascade)
+  round       MatchRound   @relation(fields: [matchId, roundIndex], references: [matchId, roundIndex], onDelete: Cascade)
+  problem     Problem      @relation(fields: [problemId], references: [id])
+  submissions Submission[]
+
+  @@unique([matchId, roundIndex, userId, ordinal])
+  @@unique([matchId, roundIndex, userId, problemId])
+  @@index([matchId, roundIndex, userId, ordinal(sort: Desc)])
+  @@map("match_player_challenges")
 }
 
 model RoundScore {
@@ -209,6 +237,7 @@ model Submission {
   matchId        String    @map("match_id") @db.Uuid
   roundIndex     Int       @map("round_index")
   userId         String    @map("user_id") @db.Uuid
+  challengeId    String?   @map("challenge_id") @db.Uuid
   kind           String
   language       String
   sourceText     String?   @map("source_text")
@@ -223,6 +252,7 @@ model Submission {
   idempotencyKey String    @map("idempotency_key")
   match          Match     @relation(fields: [matchId], references: [id], onDelete: Cascade)
   user           User      @relation(fields: [userId], references: [id])
+  challenge      MatchPlayerChallenge? @relation(fields: [challengeId], references: [id], onDelete: SetNull)
   tests          SubmissionTest[]
 
   @@unique([userId, idempotencyKey])
