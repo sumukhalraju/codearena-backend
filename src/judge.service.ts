@@ -195,7 +195,18 @@ export class JudgeService {
         },
       });
       const runningContainer = container;
-      const stream = await runningContainer.attach({ stream: true, stdin: true, stdout: true, stderr: true, hijack: true });
+      const attachOptions = {
+        stream: true,
+        stdin: true,
+        stdout: true,
+        stderr: true,
+        hijack: true,
+        // dockerode sends POST options as a request body unless these are split out.
+        // On a hijacked attach connection, that body is treated as the program's stdin.
+        _query: { stream: true, stdin: true, stdout: true, stderr: true },
+        _body: {},
+      } as Parameters<typeof runningContainer.attach>[0];
+      const stream = await runningContainer.attach(attachOptions);
       const done = new Promise<Obs>((resolve, reject) => {
         const stdout = new PassThrough();
         const stderr = new PassThrough();
