@@ -12,6 +12,132 @@ const DIFFS: Array<{ id: Difficulty; sampleIn: string; sampleOut: string; hidden
   { id: "hard", sampleIn: "9\n", sampleOut: "45\n", hidden: [["7\n", "28\n"], ["15\n", "120\n"], ["20\n", "210\n"]] },
 ];
 
+const EXTRA_CHALLENGES = [
+  {
+    id: "count-even",
+    title: "Count even numbers",
+    task: "read n followed by n integers and print how many are even.",
+    sampleInput: "4\n2 5 8 9\n",
+    sampleOutput: "2\n",
+    hidden: [["3\n0 1 2\n", "2\n"], ["5\n-3 -2 -1 0 7\n", "2\n"], ["1\n8\n", "1\n"]],
+    logicExplanation: "The condition counts odd values instead of even values.",
+    fixExplanation: "Count a value when its remainder after division by 2 is zero.",
+  },
+  {
+    id: "maximum",
+    title: "Find the largest number",
+    task: "read n followed by n integers and print the largest value.",
+    sampleInput: "4\n-5 -1 -9 2\n",
+    sampleOutput: "2\n",
+    hidden: [["3\n-8 -2 -11\n", "-2\n"], ["1\n5\n", "5\n"], ["4\n7 12 3 9\n", "12\n"]],
+    logicExplanation: "The comparison keeps the smaller value, so the program finds the minimum.",
+    fixExplanation: "Update the saved value only when the new value is larger.",
+  },
+  {
+    id: "factorial",
+    title: "Calculate a factorial",
+    task: "read n and print n factorial, treating 0 factorial as 1.",
+    sampleInput: "5\n",
+    sampleOutput: "120\n",
+    hidden: [["0\n", "1\n"], ["3\n", "6\n"], ["8\n", "40320\n"]],
+    logicExplanation: "The loop stops before n, so it never multiplies by the final factor.",
+    fixExplanation: "Include n in the multiplication loop; the initial value of 1 handles n = 0.",
+  },
+  {
+    id: "digit-sum",
+    title: "Sum the digits",
+    task: "read a non-negative integer and print the sum of its decimal digits.",
+    sampleInput: "234\n",
+    sampleOutput: "9\n",
+    hidden: [["0\n", "0\n"], ["9071\n", "17\n"], ["9999\n", "36\n"]],
+    logicExplanation: "The program adds the quotient instead of the last digit's remainder.",
+    fixExplanation: "Add n modulo 10, then remove its last digit with integer division by 10.",
+  },
+] as const;
+
+type ExtraChallenge = (typeof EXTRA_CHALLENGES)[number];
+type ExtraChallengeId = ExtraChallenge["id"];
+
+function extraCorrect(language: Language, id: ExtraChallengeId): string {
+  const programs: Record<ExtraChallengeId, Record<Language, string>> = {
+    "count-even": {
+      python: "n = int(input())\nvalues = list(map(int, input().split()))\nresult = sum(1 for value in values if value % 2 == 0)\nprint(result)\n",
+      javascript: 'const fs = require("fs");\nconst data = fs.readFileSync(0, "utf8").trim().split(/\\s+/).map(Number);\nconst n = data[0];\nconst values = data.slice(1, n + 1);\nconst result = values.filter(value => value % 2 === 0).length;\nconsole.log(result);\n',
+      c: '#include <stdio.h>\nint main(void) {\n  int n, value, result = 0;\n  if (scanf("%d", &n) != 1) return 1;\n  for (int i = 0; i < n; i++) {\n    if (scanf("%d", &value) != 1) return 1;\n    if (value % 2 == 0) result++;\n  }\n  printf("%d\\n", result);\n  return 0;\n}\n',
+      cpp: "#include <iostream>\nint main() {\n  int n, value, result = 0;\n  if (!(std::cin >> n)) return 1;\n  for (int i = 0; i < n; i++) {\n    if (!(std::cin >> value)) return 1;\n    if (value % 2 == 0) result++;\n  }\n  std::cout << result << '\\n';\n  return 0;\n}\n",
+    },
+    maximum: {
+      python: "n = int(input())\nvalues = list(map(int, input().split()))\nresult = max(values)\nprint(result)\n",
+      javascript: 'const fs = require("fs");\nconst data = fs.readFileSync(0, "utf8").trim().split(/\\s+/).map(Number);\nconst n = data[0];\nconst values = data.slice(1, n + 1);\nconst result = Math.max(...values);\nconsole.log(result);\n',
+      c: '#include <stdio.h>\nint main(void) {\n  int n, value, result;\n  if (scanf("%d", &n) != 1 || scanf("%d", &result) != 1) return 1;\n  for (int i = 1; i < n; i++) {\n    if (scanf("%d", &value) != 1) return 1;\n    if (value > result) result = value;\n  }\n  printf("%d\\n", result);\n  return 0;\n}\n',
+      cpp: "#include <iostream>\nint main() {\n  int n, value, result;\n  if (!(std::cin >> n >> result)) return 1;\n  for (int i = 1; i < n; i++) {\n    if (!(std::cin >> value)) return 1;\n    if (value > result) result = value;\n  }\n  std::cout << result << '\\n';\n  return 0;\n}\n",
+    },
+    factorial: {
+      python: "n = int(input())\nresult = 1\nfor value in range(2, n + 1):\n    result *= value\nprint(result)\n",
+      javascript: 'const fs = require("fs");\nconst n = parseInt(fs.readFileSync(0, "utf8").trim(), 10);\nlet result = 1;\nfor (let value = 2; value <= n; value++) result *= value;\nconsole.log(result);\n',
+      c: '#include <stdio.h>\nint main(void) {\n  int n;\n  long long result = 1;\n  if (scanf("%d", &n) != 1) return 1;\n  for (int value = 2; value <= n; value++) result *= value;\n  printf("%lld\\n", result);\n  return 0;\n}\n',
+      cpp: "#include <iostream>\nint main() {\n  int n;\n  long long result = 1;\n  if (!(std::cin >> n)) return 1;\n  for (int value = 2; value <= n; value++) result *= value;\n  std::cout << result << '\\n';\n  return 0;\n}\n",
+    },
+    "digit-sum": {
+      python: "n = int(input())\nresult = 0\nwhile n > 0:\n    result += n % 10\n    n //= 10\nprint(result)\n",
+      javascript: 'const fs = require("fs");\nlet n = parseInt(fs.readFileSync(0, "utf8").trim(), 10);\nlet result = 0;\nwhile (n > 0) {\n  result += n % 10;\n  n = Math.floor(n / 10);\n}\nconsole.log(result);\n',
+      c: '#include <stdio.h>\nint main(void) {\n  int n, result = 0;\n  if (scanf("%d", &n) != 1) return 1;\n  while (n > 0) {\n    result += n % 10;\n    n /= 10;\n  }\n  printf("%d\\n", result);\n  return 0;\n}\n',
+      cpp: "#include <iostream>\nint main() {\n  int n, result = 0;\n  if (!(std::cin >> n)) return 1;\n  while (n > 0) {\n    result += n % 10;\n    n /= 10;\n  }\n  std::cout << result << '\\n';\n  return 0;\n}\n",
+    },
+  };
+  return programs[id][language];
+}
+
+function extraFixStarter(language: Language, id: ExtraChallengeId): string {
+  const source = extraCorrect(language, id);
+  const replacements: Record<ExtraChallengeId, Partial<Record<Language, [string, string]>>> = {
+    "count-even": {
+      python: ["value % 2 == 0", "value % 2 != 0"],
+      javascript: ["value % 2 === 0", "value % 2 !== 0"],
+      c: ["value % 2 == 0", "value % 2 != 0"],
+      cpp: ["value % 2 == 0", "value % 2 != 0"],
+    },
+    maximum: {
+      python: ["max(values)", "min(values)"],
+      javascript: ["Math.max(...values)", "Math.min(...values)"],
+      c: ["value > result", "value < result"],
+      cpp: ["value > result", "value < result"],
+    },
+    factorial: {
+      python: ["range(2, n + 1)", "range(2, n)"],
+      javascript: ["value <= n", "value < n"],
+      c: ["value <= n", "value < n"],
+      cpp: ["value <= n", "value < n"],
+    },
+    "digit-sum": {
+      python: ["n % 10", "n // 10"],
+      javascript: ["n % 10", "Math.floor(n / 10)"],
+      c: ["n % 10", "n / 10"],
+      cpp: ["n % 10", "n / 10"],
+    },
+  };
+  const replacement = replacements[id][language];
+  if (!replacement) throw new Error(`No starter variant for ${id} in ${language}.`);
+  const broken = source.replace(replacement[0], replacement[1]);
+  if (broken === source) throw new Error(`Could not create the ${id} starter in ${language}.`);
+  return broken;
+}
+
+function extraSyntaxStarter(language: Language, id: ExtraChallengeId): string {
+  const source = extraCorrect(language, id);
+  const cFormat = id === "factorial" ? "%lld" : "%d";
+  const printLines: Record<Language, [string, string]> = {
+    python: ["print(result)\n", "print(result\n"],
+    javascript: ["console.log(result);\n", "console.log(result;\n"],
+    c: [`printf("${cFormat}\\n", result);\n`, `printf("${cFormat}\\n", result;\n`],
+    cpp: ["std::cout << result << '\\n';\n", "std::cout << result << '\\n'\n"],
+  };
+  const [validLine, brokenLine] = printLines[language];
+  const broken = source.replace(validLine, brokenLine);
+  if (broken === source) throw new Error(`Could not create the ${id} syntax starter in ${language}.`);
+  return broken;
+}
+
 const PREFIX: Record<Language, string> = { python: "py", javascript: "js", c: "c", cpp: "cpp" };
 
 function correct(language: Language): string {
@@ -85,6 +211,12 @@ export class SeedService {
         created += await this.upsertChoiceBonus(language, diff, "logic");
         created += await this.upsertCodeBonus(language, diff, "syntax", syntaxBrokenBonus(language));
         created += await this.upsertCodeBonus(language, diff, "fix", fixBrokenBonus(language));
+        for (const extra of EXTRA_CHALLENGES) {
+          created += await this.upsertExtraChoice(language, diff, "predict", extra);
+          created += await this.upsertExtraChoice(language, diff, "logic", extra);
+          created += await this.upsertExtraCode(language, diff, "syntax", extra);
+          created += await this.upsertExtraCode(language, diff, "fix", extra);
+        }
       }
     }
     log("info", "demo pack ready", { created });
@@ -211,6 +343,92 @@ export class SeedService {
       },
     });
     void problem;
+    return 1;
+  }
+
+  private async upsertExtraChoice(
+    language: Language,
+    diff: (typeof DIFFS)[number],
+    roundType: "predict" | "logic",
+    extra: ExtraChallenge,
+  ): Promise<number> {
+    const slug = `${PREFIX[language]}-${roundType}-${diff.id}-${extra.id}`;
+    if (await this.prisma.problem.findUnique({ where: { slug } })) return 0;
+    const right = Number(extra.sampleOutput.trim());
+    const options = roundType === "predict"
+      ? [
+          { id: "a", text: String(right - 1) },
+          { id: "b", text: String(right) },
+          { id: "c", text: String(right + 1) },
+          { id: "d", text: "0" },
+        ]
+      : [
+          { id: "a", text: "The program reads the input values in the wrong order." },
+          { id: "b", text: extra.logicExplanation },
+          { id: "c", text: "The output statement changes the value before printing it." },
+          { id: "d", text: "The program skips its first input value." },
+        ];
+    await this.prisma.problem.create({
+      data: {
+        slug,
+        language,
+        difficulty: diff.id,
+        roundType,
+        title: `${extra.title} (${diff.id})`,
+        promptMd: roundType === "predict"
+          ? `${extra.task}\n\nWhat does the program print for this input?\n\n\`\`\`\n${extra.sampleInput.trim()}\n\`\`\``
+          : `The program should ${extra.task} It compiles, but returns the wrong answer. Which description identifies the bug?`,
+        starterCode: roundType === "predict" ? extraCorrect(language, extra.id) : extraFixStarter(language, extra.id),
+        explanationMd: roundType === "predict"
+          ? `For the given input, the correct output is ${extra.sampleOutput.trim()}.`
+          : extra.logicExplanation,
+        options,
+        correctOptionId: "b",
+        timeLimitMs: 2000,
+        memoryLimitKb: 131072,
+        isPublished: true,
+      },
+    });
+    return 1;
+  }
+
+  private async upsertExtraCode(
+    language: Language,
+    diff: (typeof DIFFS)[number],
+    roundType: "syntax" | "fix",
+    extra: ExtraChallenge,
+  ): Promise<number> {
+    const slug = `${PREFIX[language]}-${roundType}-${diff.id}-${extra.id}`;
+    if (await this.prisma.problem.findUnique({ where: { slug } })) return 0;
+    await this.prisma.problem.create({
+      data: {
+        slug,
+        language,
+        difficulty: diff.id,
+        roundType,
+        title: `${extra.title} (${diff.id})`,
+        promptMd: `The program should ${extra.task} ${roundType === "syntax" ? "It does not compile. Fix the syntax error and keep the behavior." : "It compiles but returns the wrong answer. Fix the logic."}`,
+        starterCode: roundType === "syntax" ? extraSyntaxStarter(language, extra.id) : extraFixStarter(language, extra.id),
+        explanationMd: roundType === "syntax"
+          ? "Fix the malformed output statement and preserve the program's algorithm."
+          : extra.fixExplanation,
+        timeLimitMs: 2000,
+        memoryLimitKb: 131072,
+        isPublished: true,
+        referencePassedAt: new Date(),
+        tests: {
+          create: [
+            { visibility: "sample", ordinal: 1, inputText: extra.sampleInput, expectedOutput: extra.sampleOutput },
+            ...extra.hidden.map(([inputText, expectedOutput], index) => ({
+              visibility: "hidden",
+              ordinal: index + 1,
+              inputText,
+              expectedOutput,
+            })),
+          ],
+        },
+      },
+    });
     return 1;
   }
 
